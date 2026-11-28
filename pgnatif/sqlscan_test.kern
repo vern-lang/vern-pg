@@ -1,0 +1,46 @@
+// Tests de pgnatif.sqlscan (purs, sans serveur) : références $n hors littéraux et
+// décodage des cellules bytea.
+import testing
+import pgnatif.sqlscan
+
+fun n(sql: String): Int = sqlscan.countParams(sql)
+
+@test fun countsReferences() {
+    testing.assertEquals(n("SELECT $1"), 1)
+    testing.assertEquals(n("SELECT $1, $2, $1"), 3, "chaque occurrence compte")
+    testing.assertEquals(n(""), 0)
+    testing.assertEquals(n("SELECT $1, $12"), 2)
+    testing.assertEquals(n("SELECT $99"), 1)
+    testing.assertEquals(n("SELECT a\$b"), 0, "\$ non suivi d'un chiffre")
+}
+
+@test fun ignoresLiteralsAndComments() {
+    testing.assertEquals(n("SELECT '$1'"), 0)
+    testing.assertEquals(n("SELECT '$1', $2"), 1)
+    testing.assertEquals(n("SELECT 'a''b', $1"), 1, "apostrophe échappée")
+    testing.assertEquals(n("SELECT 'a''', $1"), 1, "apostrophe échappée en fin de chaîne")
+    testing.assertEquals(n("SELECT \"$1\", $2"), 1, "identifiant entre guillemets")
+    testing.assertEquals(n("SELECT $1 -- $2\n, $3"), 2)
+    testing.assertEquals(n("SELECT $1 -- $2"), 1)
+    testing.assertEquals(n("SELECT /* $2 */ $1"), 1)
+    testing.assertEquals(n("SELECT /* /* $3 */ $1 */ $2"), 2, "bloc non imbriqué, comme PostgreSQL")
+    testing.assertEquals(n("SELECT $1 /* $2"), 1, "bloc non fermé")
+    testing.assertEquals(n("SELECT \$tag\$ $1 \$tag\$, $2"), 1)
+    testing.assertEquals(n("SELECT \$a_b\$ $1 \$a_b\$, $2"), 1)
+    testing.assertEquals(n("SELECT \$\$abc\$\$, $1"), 1)
+}
+
+@test fun decodesBytea(): Result<Unit, String> {
+    val b = sqlscan.bytesOfHexText("\\x00ff")?
+    testing.assertEquals(b.size(), 2)
+    testing.assertEquals(b.byteAt(0) as Int, 0)
+    testing.assertEquals(b.byteAt(1) as Int, 255)
+    val u = sqlscan.bytesOfHexText("\\xCAFE")?
+    testing.assertEquals(u.byteAt(0) as Int, 202)
+    testing.assertEquals(u.byteAt(1) as Int, 254)
+    testing.assertErr(sqlscan.bytesOfHexText("\\x0"), "longueur impaire")
+    testing.assertErr(sqlscan.bytesOfHexText("abc"), "sans préfixe")
+    testing.assertErr(sqlscan.bytesOfHexText(""))
+    testing.assertErr(sqlscan.bytesOfHexText("\\xzz"))
+    return Ok(())
+}

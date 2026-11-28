@@ -1,0 +1,21 @@
+// Exemple d'utilisation de pgnatif : la conninfo vient du premier argument, sinon de
+// PGNATIF_URL, sinon des variables PG* (comme libpq).
+//
+//   KERN_LIB=$PWD kern run exemple.kern "host=127.0.0.1 dbname=kern user=kern"
+import pgnatif.api
+
+fun main(args: List<String>): Result<Unit, String> {
+    val info = if (args.size() > 0) { args.get(0) } else { getenv("PGNATIF_URL").unwrapOr("") }
+    val db = api.connect(info)?
+    println("connecté (${api.version()})")
+    db.exec("CREATE TEMP TABLE fruits (id int, nom text, note text)")?
+    db.transaction({ tx ->
+        tx.exec("INSERT INTO fruits VALUES ($1, $2, $3)", listOf<String?>("1", "pomme", "croquante"))?
+        tx.exec("INSERT INTO fruits VALUES ($1, $2, $3)", listOf<String?>("2", "poire", null))?
+        Ok(Unit)
+    })?
+    for (r in db.query("SELECT id, nom, note FROM fruits ORDER BY id")?) {
+        println("${r.get(0)} ${r.get(1)} ${r.column("note")? ?: "(NULL)"}")
+    }
+    return Ok(())
+}

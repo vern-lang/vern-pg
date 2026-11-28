@@ -1,0 +1,34 @@
+// Tests de pgnatif.auth sans serveur : mot de passe md5 (référence calculée par
+// Python hashlib), champs et nonce SCRAM.
+import testing
+import pgnatif.auth
+import pgnatif.wire
+
+@test @unsafe fun md5Password() {
+    // md5(md5("pass" + "kern") + sel 01 02 03 04), le sel suivant le code 5 de la trame 'R'
+    val body = Memory.alloc(8L)
+    var k = wire.writeBE32(body, 0L, 5L)
+    k = wire.writeU8(body, k, 1)
+    k = wire.writeU8(body, k, 2)
+    k = wire.writeU8(body, k, 3)
+    k = wire.writeU8(body, k, 4)
+    testing.assertEquals(auth.md5Password("pass", "kern", body), "md5a13d3cb898dc3c939f1f00c4fd36b321")
+    Memory.free(body)
+}
+
+@test @unsafe fun md5Vectors() {
+    val e = ""
+    testing.assertEquals(auth.md5Hex2(e.rawData(), 0L, e.rawData(), 0L), "d41d8cd98f00b204e9800998ecf8427e")
+    val a = "ab"
+    val b = "c"
+    testing.assertEquals(auth.md5Hex2(a.rawData(), 2L, b.rawData(), 1L), "900150983cd24fb0d6963f7d28e17f72")
+}
+
+@test fun scramFields() {
+    testing.assertEquals(auth.scramField("r=abc,s=salt,i=4096", "i") ?: "?", "4096")
+    testing.assertEquals(auth.scramField("r=abc,s=sa=lt", "s") ?: "?", "sa=lt")
+    testing.assertNull(auth.scramField("r=abc", "v"))
+    val nonce = auth.scramNonce()
+    testing.assertEquals(nonce.size(), 32, "base64 de 24 octets")
+    testing.assertNotEquals(nonce, auth.scramNonce(), "nonce aléatoire")
+}

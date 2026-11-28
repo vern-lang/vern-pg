@@ -1,26 +1,129 @@
-// pgnatif.wire : PostgreSQL v3 protocol written in pure Kern, on top of the `net`
-// module (raw TCP, without libpq). See the protocol docs (PostgreSQL docs, chapter 55).
+// pgnatif.wire : couche basse du pilote PostgreSQL pgnatif (protocole v3, chapitre 55 de
+// la documentation PostgreSQL), écrite en Kern au-dessus de `net` et `net.tls`.
 //
-// - Frames: one type byte, a big-endian length (including itself), the body.
-//   Writing via pure offset functions (`write*`: each writes at [n] bytes and returns
-//   the new offset, no mutable struct across calls); the 5-byte header is filled in
-//   by `sendFrame`. Reading: `readMessage` returns a `Msg` whose body is a malloc'd
-//   block freed automatically (@drop).
-// - Startup: SSLRequest probe (TLS out of scope in v1: 'S' = clear error, 'N' =
-//   continue in cleartext), StartupMessage, then `trust`, `password` (cleartext),
-//   `md5` and `scram-sha-256` authentications — everything that needs no TLS.
-// - Queries: extended protocol (Parse/Bind/Describe/Execute/Sync), text format on
-//   both sides (like libpq without parameters): no injection possible.
-// - The pub functions take the socket state (`Address`) returned by `net.intoRaw`:
-//   they are only called from `@unsafe` code (pgnatif.api).
+// - Bloc de connexion (tas) : état du socket, tampon de lecture, mode TLS, état de la
+//   transaction (octet du dernier ReadyForQuery), file des notifications reçues pendant
+//   une requête. Toutes les fonctions prennent son adresse ; pgnatif le possède
+//   (`Connection`, libéré par `@drop`) et le prête (`Transaction`).
+// - Écriture des trames : fonctions pures à décalage (`write*` écrit à l'octet [n] et
+//   rend le décalage suivant) ; `sendFrame` remplit l'en-tête de 5 octets.
+// - Lecture : le tampon de 64 Ko se remplit par gros blocs (un seul `recv` pour beaucoup
+//   de petites trames) ; le corps rendu par `readFrame` pointe DANS le tampon et reste
+//   valide jusqu'au `readFrame` suivant. Toute lecture dans un corps est bornée par sa
+//   longueur : une trame tronquée ou corrompue rend `Err`, jamais une lecture hors trame.
+//
+// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
 
 import sys.libc
-import net
 import net.socket
-import pgnatif.tlsio
-import pgnatif.sqlscan
+import net.tls
 
-// --- Frame writing (pure offset functions) ---
+// --- Bloc de connexion ---
+//
+// [0] état du socket (Address, `net.socket`)   [8] tampon de lecture (Address)
+// [16] capacité du tampon (Long)                [24] octets lus (Long)
+// [32] position de lecture (Long)               [40] TLS (Int : 1 = session TLS)
+// [44] état de la transaction (Int : 'I', 'T', 'E' ; 0 avant le premier 'Z')
+// [48] file des notifications (Address, 0 = vide) [56] sa longueur [64] sa capacité
+
+@unsafe
+pub fun newConn(st: Address, useTls: Bool): Address {
+    val c = Memory.alloc(72L)
+    Memory.write<Address>(c, 0L, own st)
+    Memory.write<Address>(c, 8L, own Memory.alloc(65536L))
+    Memory.write<Long>(c, 16L, own 65536L)
+    Memory.write<Long>(c, 24L, own 0L)
+    Memory.write<Long>(c, 32L, own 0L)
+    Memory.write<Int>(c, 40L, own (if (useTls) { 1 } else { 0 }))
+    Memory.write<Int>(c, 44L, own 0)
+    Memory.write<Address>(c, 48L, own Memory.nullAddress())
+    Memory.write<Long>(c, 56L, own 0L)
+    Memory.write<Long>(c, 64L, own 0L)
+    return c
+}
+
+@unsafe
+pub fun socketOf(c: Address): Address = Memory.read<Address>(c, 0L)
+
+@unsafe
+pub fun isTls(c: Address): Bool = Memory.read<Int>(c, 40L) == 1
+
+// Octet d'état du dernier ReadyForQuery : 'I' (73) hors transaction, 'T' (84) dans une
+// transaction, 'E' (69) dans une transaction en erreur.
+@unsafe
+pub fun txStatus(c: Address): Int = Memory.read<Int>(c, 44L)
+
+// Fin de session : Terminate ('X') par le même canal que le reste (chiffré en TLS),
+// fermeture du canal, libération du tampon, de la file et du bloc. Erreurs ignorées :
+// le serveur a pu fermer la connexion avant nous.
+@unsafe
+pub fun close(c: Address): Unit {
+    val buf = Memory.alloc(5L)
+    writeBE32(buf, writeU8(buf, 0L, 88), 4L)
+    val sent = sendAll(c, buf, 5L)
+    Memory.free(buf)
+    val st = socketOf(c)
+    if (isTls(c)) {
+        val closed = tls.closeRaw(st)
+    } else {
+        val closed = socket.stateClose(st)
+    }
+    Memory.free(Memory.read<Address>(c, 8L))
+    val q = Memory.read<Address>(c, 48L)
+    if (!q.isNull()) {
+        Memory.free(q)
+    }
+    Memory.free(c)
+}
+
+// Délai de lecture (null = sans limite) : au-delà, la lecture rend `Err` (« délai
+// d'attente dépassé ») ; les octets déjà reçus restent dans le tampon.
+@unsafe
+pub fun setReadTimeout(c: Address, timeout: Duration?): Result<Unit, String> {
+    val r = socket.setTimeout(socketOf(c), libc.SO_RCVTIMEO(), 2, timeout, "délai de lecture")
+    if (r.isErr()) {
+        return Err(r.error().message)
+    }
+    return Ok(())
+}
+
+// --- Canal (clair ou TLS) ---
+
+// Au plus [n] octets dans [dst] ; 0 = fin du flux.
+@unsafe
+fun recvInto(c: Address, dst: Address, n: Long): Result<Long, String> {
+    if (isTls(c)) {
+        val k = tls.recvRaw(socketOf(c), dst, n)
+        if (k.isErr()) {
+            return Err(k.error().message)
+        }
+        return Ok(k.unwrap())
+    }
+    val k = socket.plainRecv(socketOf(c), dst, n)
+    if (k.isErr()) {
+        return Err(k.error().message)
+    }
+    return Ok(k.unwrap())
+}
+
+// Envoie les [n] octets de [p].
+@unsafe
+pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
+    if (isTls(c)) {
+        val k = tls.sendRaw(socketOf(c), p, n)
+        if (k.isErr()) {
+            return Err(k.error().message)
+        }
+        return Ok(())
+    }
+    val k = socket.plainSend(socketOf(c), p, n)
+    if (k.isErr()) {
+        return Err(k.error().message)
+    }
+    return Ok(())
+}
+
+// --- Écriture des trames ---
 
 @unsafe
 pub fun writeU8(buf: Address, n: Long, v: Int): Long {
@@ -28,14 +131,14 @@ pub fun writeU8(buf: Address, n: Long, v: Int): Long {
     return n + 1L
 }
 
-// 16-bit big-endian integer.
+// Entier 16 bits gros-boutiste.
 @unsafe
 pub fun writeBE16(buf: Address, n: Long, v: Int): Long {
     val m = writeU8(buf, n, (v shr 8) and 255)
     return writeU8(buf, m, v and 255)
 }
 
-// 32-bit big-endian integer (v may be negative: two's complement).
+// Entier 32 bits gros-boutiste ([v] peut être négatif : complément à deux).
 @unsafe
 pub fun writeBE32(buf: Address, n: Long, v: Long): Long {
     var i = 3
@@ -47,7 +150,7 @@ pub fun writeBE32(buf: Address, n: Long, v: Long): Long {
     return m
 }
 
-// Zero-terminated text (a Kern String never contains a null byte).
+// Texte terminé par zéro (une `String` Kern n'a jamais d'octet nul).
 @unsafe
 pub fun writeCStr(buf: Address, n: Long, s: String): Long {
     val size = s.size() as Long
@@ -55,7 +158,7 @@ pub fun writeCStr(buf: Address, n: Long, s: String): Long {
     return writeU8(buf, n + size, 0)
 }
 
-// Raw byte run (known length, no trailing zero).
+// Suite d'octets de longueur connue (sans zéro final).
 @unsafe
 pub fun writeRaw(buf: Address, n: Long, src: Address, m: Long): Long {
     if (m > 0L) {
@@ -64,246 +167,183 @@ pub fun writeRaw(buf: Address, n: Long, src: Address, m: Long): Long {
     return n + m
 }
 
-// Sends the frame of type [tag]: the header (type + big-endian length) is filled in
-// here, then the whole frame goes out in a single send.
+// Envoie la trame de type [tag] écrite dans [buf] à partir de l'octet 5 (longueur
+// totale [n]) : l'en-tête (type + longueur gros-boutiste, qui se compte elle-même mais
+// pas le type) est rempli ici ; la trame part en un seul envoi.
 @unsafe
-pub fun sendFrame(r: Reader, buf: Address, n: Long, tag: Int): Result<Unit, String> {
-    Memory.write<UByte>(buf, 0L, own (tag as UByte))
-    val bodyLen = n - 1L   // the PG length includes itself, not the tag
-    var i = 0
-    while (i < 4) {
-        Memory.write<UByte>(buf, 1L + (i as Long), own (((bodyLen shr ((3 - i) * 8)) and 255L) as UByte))
-        i += 1
-    }
-    return sendAll(r, buf, n)
+pub fun sendFrame(c: Address, buf: Address, n: Long, tag: Int): Result<Unit, String> {
+    writeBE32(buf, writeU8(buf, 0L, tag), n - 1L)
+    return sendAll(c, buf, n)
 }
 
-// --- Frame reading ---
-
-// Read buffer of a connection: frames are read in large chunks (~64 KB), with no
-// allocation and no recv per message. The state lives in an allocated (heap) block, so
-// a Reader borrowed read-only is enough everywhere. The body returned by readFrame
-// points INTO the buffer: it stays valid until the next readFrame.
-//
-// Heap block: [0] socket (Address, 8 B) [8] buffer (Address, 8 B) [16] len (Long)
-// [24] pos (Long) [32] SSL session (Address, 0 = cleartext) [40] read timeout ms (Long, -1 = infinite)
-pub struct Reader {
-    val heap: Address
+// Requête du protocole simple ('Q' + texte + zéro), en un seul envoi.
+@unsafe
+pub fun sendSimple(c: Address, sql: String): Result<Unit, String> {
+    val n = 6L + (sql.size() as Long)
+    val buf = Memory.alloc(n)
+    writeCStr(buf, 5L, sql)
+    val s = sendFrame(c, buf, n, 81)
+    Memory.free(buf)
+    return s
 }
 
-@unsafe
-pub fun newReader(st: Address): Reader {
-    val h = Memory.alloc(48L)
-    Memory.write<Address>(h, 0L, own st)
-    Memory.write<Address>(h, 8L, own Memory.alloc(65536L))
-    Memory.write<Long>(h, 16L, own 0L)
-    Memory.write<Long>(h, 24L, own 0L)
-    Memory.write<Address>(h, 32L, own Memory.nullAddress())
-    Memory.write<Long>(h, 40L, own (-1L))
-    return Reader { heap = h }
-}
+// --- Lecture des trames ---
 
-// Same buffer, but the SSL session [ssl] encrypts everything (after the SSLRequest 'S' probe).
-@unsafe
-pub fun newReaderTls(st: Address, ssl: Address): Reader {
-    val h = Memory.alloc(48L)
-    Memory.write<Address>(h, 0L, own st)
-    Memory.write<Address>(h, 8L, own Memory.alloc(65536L))
-    Memory.write<Long>(h, 16L, own 0L)
-    Memory.write<Long>(h, 24L, own 0L)
-    Memory.write<Address>(h, 32L, own ssl)
-    Memory.write<Long>(h, 40L, own (-1L))
-    return Reader { heap = h }
-}
-
-pub @drop fun Reader.close(): Unit {
-    val ssl = Memory.read<Address>(this.heap, 32L)
-    if (!ssl.isNull()) {
-        tlsio.closeSsl(ssl)
-    }
-    Memory.free(Memory.read<Address>(this.heap, 8L))
-    Memory.free(this.heap)
-}
-
-// Read timeout in milliseconds (-1 = infinite, default). Past it, reading returns
-// Err("read timeout exceeded") — the connection stays usable afterwards.
-@unsafe
-pub fun Reader.setReadTimeout(ms: Long): Unit = Memory.write<Long>(this.heap, 40L, own ms)
-
-// Raw socket of the connection (to close it, and for the cleartext SSL probe).
-@unsafe
-pub fun Reader.socketOf(): Address = Memory.read<Address>(this.heap, 0L)
-
-// Receive: at most [n] bytes into [dst], 0 = end of stream (cleartext or TLS).
-@unsafe
-fun recvInto(r: Reader, dst: Address, n: Long): Result<Long, String> {
-    val timeout = Memory.read<Long>(r.heap, 40L)
-    if (timeout >= 0L) {
-        val p = socket.pollOne(socket.stateFd(r.socketOf()), 1, timeout as Int)   // POLLIN
-        if (p == 0) {
-            return Err("read timeout exceeded (${timeout} ms)")
-        }
-        if (p < 0) {
-            return Err("read poll failed")
-        }
-    }
-    val ssl = Memory.read<Address>(r.heap, 32L)
-    if (!ssl.isNull()) {
-        return tlsio.tlsRecv(ssl, dst, n)
-    }
-    val k = socket.plainRecv(r.socketOf(), dst, n)
-    if (k.isErr()) {
-        return Err(k.error().message)
-    }
-    return Ok(k.unwrap())
-}
-
-// Write: all [n] bytes of [p] (cleartext or TLS).
-@unsafe
-pub fun sendAll(r: Reader, p: Address, n: Long): Result<Unit, String> {
-    val ssl = Memory.read<Address>(r.heap, 32L)
-    if (!ssl.isNull()) {
-        return tlsio.tlsSend(ssl, p, n)
-    }
-    val k = socket.plainSend(r.socketOf(), p, n)
-    if (k.isErr()) {
-        return Err(k.error().message)
-    }
-    return Ok(())
+// Trame lue dans le tampon : le corps est un emprunt (rien à libérer) valable jusqu'au
+// `readFrame` suivant.
+pub struct Frame {
+    pub val tag: Int
+    val body: Address
+    pub val len: Long
 }
 
 @unsafe
-fun rBuf(r: Reader): Address = Memory.read<Address>(r.heap, 8L)
+pub fun Frame.raw(): Address = this.body
 
-@unsafe
-fun rLen(r: Reader): Long = Memory.read<Long>(r.heap, 16L)
+pub @drop fun Frame.close(): Unit = ()
 
+// Garantit [needed] octets lisibles à partir de la position : compacte le tampon,
+// l'agrandit si une trame dépasse sa capacité, puis lit le socket. Les octets reçus sont
+// comptés au fur et à mesure : après un délai dépassé, rien n'est perdu.
 @unsafe
-fun setLen(r: Reader, v: Long): Unit = Memory.write<Long>(r.heap, 16L, own v)
-
-@unsafe
-fun rPos(r: Reader): Long = Memory.read<Long>(r.heap, 24L)
-
-@unsafe
-fun setPos(r: Reader, v: Long): Unit = Memory.write<Long>(r.heap, 24L, own v)
-
-// Refills the buffer if [pos, len[ does not hold `needed` bytes: compacts first,
-// grows the buffer if a frame exceeds the capacity, then reads from the socket.
-@unsafe
-fun refill(r: Reader, needed: Long): Result<Unit, String> {
-    var pos = rPos(r)
-    var len = rLen(r)
-    var buf = rBuf(r)
-    var capa = 65536L
+fun refill(c: Address, needed: Long): Result<Unit, String> {
+    var pos = Memory.read<Long>(c, 32L)
+    var len = Memory.read<Long>(c, 24L)
     if (len - pos >= needed) {
         return Ok(())
     }
+    var buf = Memory.read<Address>(c, 8L)
+    var capa = Memory.read<Long>(c, 16L)
     if (pos > 0L) {
         Memory.move(buf, Memory.offset(buf, pos), len - pos)
         len -= pos
         pos = 0L
+        Memory.write<Long>(c, 32L, own 0L)
+        Memory.write<Long>(c, 24L, own len)
     }
     if (capa < needed) {
         capa = needed + 65536L
         buf = Memory.realloc(buf, capa)
-        Memory.write<Address>(r.heap, 8L, own buf)
+        Memory.write<Address>(c, 8L, own buf)
+        Memory.write<Long>(c, 16L, own capa)
     }
     while (len < needed) {
-        val n = recvInto(r, Memory.offset(buf, len), capa - len)?
+        val n = recvInto(c, Memory.offset(buf, len), capa - len)?
         if (n == 0L) {
-            return Err("connection closed by the server")
+            return Err("connexion fermée par le serveur")
         }
         len += n
+        Memory.write<Long>(c, 24L, own len)
     }
-    setLen(r, len)
-    setPos(r, pos)
     return Ok(())
 }
 
-// Reads one frame from the buffer (a single recv while the buffer suffices).
+// Lit la trame suivante, quelle qu'elle soit. Un ReadyForQuery ('Z') met à jour l'état
+// de la transaction.
 @unsafe
-pub fun readFrame(r: Reader): Result<Frame, String> {
-    refill(r, 5L)?
-    val buf = rBuf(r)
-    val pos = rPos(r)
-    val tag = Memory.read<UByte>(buf, pos) as Int
-    val total = readBE32(buf, pos + 1L)
+pub fun readAny(c: Address): Result<Frame, String> {
+    refill(c, 5L)?
+    val pos = Memory.read<Long>(c, 32L)
+    val head = Memory.offset(Memory.read<Address>(c, 8L), pos)
+    val tag = Memory.read<UByte>(head, 0L) as Int
+    val total = readBE32(head, 1L)
+    if (total < 4L || total > 1073741824L) {
+        return Err("trame invalide du serveur : longueur ${total}")
+    }
     val bodyLen = total - 4L
-    if (bodyLen < 0L) {
-        return Err("invalid message length (${total})")
+    refill(c, 5L + bodyLen)?
+    val p = Memory.read<Long>(c, 32L)
+    val body = Memory.offset(Memory.read<Address>(c, 8L), p + 5L)
+    Memory.write<Long>(c, 32L, own (p + 5L + bodyLen))
+    if (tag == 90 && bodyLen >= 1L) {
+        Memory.write<Int>(c, 44L, own (Memory.read<UByte>(body, 0L) as Int))
     }
-    refill(r, 5L + bodyLen)?
-    val b2 = rBuf(r)
-    val p2 = rPos(r)
-    setPos(r, p2 + 5L + bodyLen)
-    return Ok(Frame { tag = tag, body = Memory.offset(b2, p2 + 5L), len = bodyLen })
+    return Ok(Frame { tag = tag, body = body, len = bodyLen })
 }
 
-// Frame read from the buffer: the body is a borrow (NO associated free).
-pub struct Frame {
-    pub val tag: Int
-    val body: Address    // borrow into the Reader's buffer: never freed here
-    pub val len: Long
-}
-
-// Body of the read frame (borrow into the Reader's buffer).
+// Lit la trame suivante d'une réponse : une notification ('A') arrivée entre-temps est
+// mise en file pour `waitNotification` (comme libpq) et n'est pas rendue.
 @unsafe
-pub fun Frame.raw(): Address = this.body
-
-// The body is not owned (borrow into the buffer): nothing to free.
-pub @drop fun Frame.close(): Unit = ()
-
-// Received frame: the body is a malloc'd block freed automatically at end of scope.
-pub struct Msg {
-    pub val tag: Int
-    val body: Address    // private here; pgnatif.api never touches it directly
-    pub val len: Long    // body length, without the header
-}
-
-// Freeing the frame body, called automatically (@drop, lot 06).
-pub @drop fun Msg.close(): Unit {
-    Memory.free(this.body)
-}
-
-// Raw body of the frame (malloc'd block, borrowed: do not free twice).
-@unsafe
-pub fun Msg.raw(): Address = this.body
-
-@unsafe
-pub fun readExact(st: Address, dst: Address, n: Long): Result<Unit, String> {
-    var got = 0L
-    while (got < n) {
-        val r = socket.plainRecv(st, Memory.offset(dst, got), n - got)
-        if (r.isErr()) {
-            return Err(r.error().message)
+pub fun readFrame(c: Address): Result<Frame, String> {
+    while (true) {
+        val f = readAny(c)?
+        if (f.tag != 65) {
+            return Ok(f)
         }
-        val k = r.unwrap()
-        if (k == 0L) {
-            return Err("connection closed by the server (read ${n - got} byte(s) out of ${n})")
-        }
-        got += k
+        enqueue(c, f.raw(), f.len)
+    }
+    return Err("bug interne : boucle de lecture")
+}
+
+// Lit les trames jusqu'au ReadyForQuery ('Z') : remet le protocole en phase après une
+// erreur, la connexion reste utilisable.
+@unsafe
+pub fun drainToReady(c: Address): Result<Unit, String> {
+    var done = false
+    while (!done) {
+        val f = readFrame(c)?
+        done = f.tag == 90
     }
     return Ok(())
 }
 
-// Reads a 32-bit big-endian integer at [o] bytes into [p] (interpreted as signed: frame
-// lengths never exceed 2^31, and a NULL DataRow is -1).
+// --- File des notifications : [longueur BE32][corps de la trame 'A'] à la suite ---
+
+@unsafe
+fun enqueue(c: Address, body: Address, n: Long): Unit {
+    var q = Memory.read<Address>(c, 48L)
+    val len = Memory.read<Long>(c, 56L)
+    var capa = Memory.read<Long>(c, 64L)
+    if (len + 4L + n > capa) {
+        capa = (len + 4L + n) * 2L + 256L
+        if (q.isNull()) {
+            q = Memory.alloc(capa)
+        } else {
+            q = Memory.realloc(q, capa)
+        }
+        Memory.write<Address>(c, 48L, own q)
+        Memory.write<Long>(c, 64L, own capa)
+    }
+    writeRaw(q, writeBE32(q, len, n), body, n)
+    Memory.write<Long>(c, 56L, own (len + 4L + n))
+}
+
+// Première notification en file (corps copié dans un bloc à libérer par l'appelant,
+// longueur en [lenOut]), ou l'adresse nulle si la file est vide.
+@unsafe
+pub fun dequeue(c: Address, lenOut: Address): Address {
+    val len = Memory.read<Long>(c, 56L)
+    if (len == 0L) {
+        return Memory.nullAddress()
+    }
+    val q = Memory.read<Address>(c, 48L)
+    val n = readBE32(q, 0L)
+    val out = Memory.alloc(if (n > 0L) { n } else { 1L })
+    writeRaw(out, 0L, Memory.offset(q, 4L), n)
+    Memory.move(q, Memory.offset(q, 4L + n), len - 4L - n)
+    Memory.write<Long>(c, 56L, own (len - 4L - n))
+    Memory.write<Long>(lenOut, 0L, own n)
+    return out
+}
+
+// --- Lecture dans un corps de trame (bornée par sa longueur) ---
+
+// Entier 32 bits gros-boutiste lu en [o] (signé : un NULL de DataRow vaut -1).
 @unsafe
 pub fun readBE32(p: Address, o: Long): Long {
     var v = 0L
-    var i = 0
-    while (i < 4) {
-        v = (v shl 8) or ((Memory.read<UByte>(p, o + (i as Long)) as Int) as Long)
-        i += 1
+    var i = 0L
+    while (i < 4L) {
+        v = (v shl 8) or ((Memory.read<UByte>(p, o + i) as Int) as Long)
+        i += 1L
     }
-    // Signed interpretation: a NULL DataRow (FF FF FF FF) is -1.
     if (v > 0x7FFFFFFFL) {
         v = v - 0x100000000L
     }
     return v
 }
 
-// Reads a 16-bit big-endian integer at [o] bytes into [p].
+// Entier 16 bits gros-boutiste lu en [o].
 @unsafe
 pub fun readBE16(p: Address, o: Long): Int {
     val a = Memory.read<UByte>(p, o) as Int
@@ -311,25 +351,27 @@ pub fun readBE16(p: Address, o: Long): Int {
     return (a shl 8) or b
 }
 
-// Reads the zero-terminated string starting at [o]; returns (text, size including the zero).
+// Texte terminé par zéro lu en [o] dans un corps de [end] octets, et sa taille zéro
+// compris. Pas de zéro avant la fin du corps : trame corrompue, `Err`.
 pub struct Pair {
     pub val a: String
     pub val b: Long
 }
 
 @unsafe
-pub fun readCStr(p: Address, o: Long): Result<Pair, String> {
+pub fun readCStr(p: Address, o: Long, end: Long): Result<Pair, String> {
     var n = 0L
-    while (Memory.read<UByte>(p, o + n) != 0) {
+    while (o + n < end && Memory.read<UByte>(p, o + n) != 0) {
         n += 1L
     }
-    val s = stringFrom(Memory.offset(p, o), n)
-    return Ok(Pair { a = s, b = n + 1L })
+    if (o + n >= end) {
+        return Err("trame invalide du serveur : texte sans zéro final")
+    }
+    return Ok(Pair { a = stringFrom(Memory.offset(p, o), n), b = n + 1L })
 }
 
-// New String copied from [n] bytes of [p]: stringBuffer buffer + move + stringFinish
-// (the trailing zero is written by stringFinish), without UTF-8 validation — the session's
-// text protocol (client_encoding=UTF8) guarantees null-free UTF-8.
+// Nouvelle `String` copiée des [n] octets de [p], sans validation UTF-8 : la session est
+// en `client_encoding=UTF8` et le protocole texte ne transporte pas d'octet nul.
 @unsafe
 pub fun stringFrom(p: Address, n: Long): String {
     val buf = Memory.stringBuffer(n + 1L)
@@ -337,8 +379,8 @@ pub fun stringFrom(p: Address, n: Long): String {
     return Memory.stringFinish(buf, n)
 }
 
-// Reads an ErrorResponse ('E'): fields (1 type byte, zero-terminated text), the list
-// ends with a lone null byte. Returned message: "M (code C)". pub for tests.
+// Message d'un ErrorResponse ('E') : champs (un octet de type, texte terminé par zéro),
+// liste finie par un octet nul. Rend « message (code XXXXX) ».
 @unsafe
 pub fun parseError(body: Address, len: Long): Result<String, String> {
     var cur = 0L
@@ -350,7 +392,7 @@ pub fun parseError(body: Address, len: Long): Result<String, String> {
         if (key == 0) {
             break
         }
-        val pr = readCStr(body, cur)?
+        val pr = readCStr(body, cur, len)?
         cur += pr.b
         if (key == 77) {
             message = pr.a
@@ -363,371 +405,3 @@ pub fun parseError(body: Address, len: Long): Result<String, String> {
     }
     return Ok("${message} (code ${code})")
 }
-
-@unsafe
-pub fun readMessage(st: Address): Result<Msg, String> {
-    val hdr = Memory.alloc(5L)
-    val r = readExact(st, hdr, 5L)
-    if (r.isErr()) {
-        Memory.free(hdr)
-        return Err(r.error())
-    }
-    val tag = Memory.read<UByte>(hdr, 0L) as Int
-    val total = readBE32(hdr, 1L)
-    Memory.free(hdr)
-    val bodyLen = total - 4L
-    if (bodyLen < 0L) {
-        return Err("invalid message length (${total})")
-    }
-    val body = Memory.alloc(bodyLen)
-    val rb = readExact(st, body, bodyLen)
-    if (rb.isErr()) {
-        Memory.free(body)
-        return Err(rb.error())
-    }
-    return Ok(Msg { tag = tag, body = body, len = bodyLen })
-}
-
-// --- Queries ---
-
-// Counts the $1, $2... references in the SQL (like pg.kern; $n inside SQL string
-// literals are wrongly counted — shared v1 limitation).
-fun countParams(sql: String): Int {
-    var n = 0
-    var i = 0
-    val size = sql.size()
-    while (i < size) {
-        if (sql.substring(i, i + 1) == "$" && i + 1 < size) {
-            val c = sql.byteAt(i + 1) as Int
-            if (c >= 48 && c <= 57) {
-                n += 1
-                while (i + 1 < size) {
-                    val d = sql.byteAt(i + 1) as Int
-                    if (d < 48 || d > 57) {
-                        break
-                    }
-                    i += 1
-                }
-            }
-        }
-        i += 1
-    }
-    return n
-}
-
-// The number of $n must match the parameter list: otherwise panic (a program bug,
-// not an expected server error).
-fun checkParams(sql: String, params: List<String?>): Unit {
-    val n = sqlscan.countParams(sql)
-    if (n != params.size()) {
-        panic("query has ${n} parameter reference(s) but the values list has ${params.size()}")
-    }
-}
-
-// Query result: all text (format 0), like libpq without parameters.
-pub struct Answer {
-    pub val columns: List<String>   // name of each column (empty when no row is returned)
-    pub val values: List<String>    // cell (i, j) at i * columns + j ; NULL -> ""
-    pub val nulls: List<Bool>       // is cell (i, j) NULL?
-    pub val rows: Int
-    pub val status: String          // CommandComplete tag (e.g. "SELECT 3")
-}
-
-// Query via the extended protocol: Parse, Bind (text parameters), Describe, Execute,
-// Sync; reads the reply until ReadyForQuery.
-@unsafe
-pub fun query(r: Reader, sql: String, params: List<String?>): Result<Answer, String> {
-    var columns = mutableListOf<String>()
-    var values = mutableListOf<String>()
-    var nulls = mutableListOf<Bool>()
-    val o = queryInto(r, sql, params, columns, values, nulls)?
-    return Ok(Answer { columns = columns, values = values, nulls = nulls, rows = o.rows, status = o.status })
-}
-
-// Variant of query that fills the caller's lists: no intermediate Answer copy.
-@unsafe
-pub fun queryInto(r: Reader, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
-    checkParams(sql, params)
-    // Each message writes its header inline (tag, then length, then body); the five
-    // messages of the extended protocol go out in a single send.
-    var capacity = 1024L + (sql.size() as Long)
-    for (p in params) {
-        if (p != null) {
-            capacity += (p.size() as Long) + 4L
-        }
-    }
-    val buf = Memory.alloc(capacity)
-    var n = 0L
-    // Parse: unnamed statement, no parameter types (inferred by the server).
-    n = writeU8(buf, n, 80)
-    // The PG length includes itself: 4 (the field) + the body (empty name \0 + sql\0 +
-    // BE16 of the types), excluding the tag byte.
-    n = writeBE32(buf, n, 8L + (sql.size() as Long))
-    n = writeCStr(buf, n, "")
-    n = writeCStr(buf, n, sql)
-    n = writeBE16(buf, n, 0)
-    // Bind: unnamed portal and statement, all parameters in text (format 0).
-    n = writeU8(buf, n, 66)
-    n = writeBE32(buf, n, 4L + paramsSize(params))
-    n = writeCStr(buf, n, "")
-    n = writeCStr(buf, n, "")
-    n = writeBE16(buf, n, 0)
-    n = writeBE16(buf, n, params.size())
-    for (p in params) {
-        if (p == null) {
-            n = writeBE32(buf, n, -1L)   // NULL: length -1, no data
-        } else {
-            n = writeBE32(buf, n, p.size() as Long)
-            n = writeRaw(buf, n, p.rawData(), p.size() as Long)
-        }
-    }
-    // Result formats: 0 = all text.
-    n = writeBE16(buf, n, 0)
-    // Describe: unnamed portal.
-    n = writeU8(buf, n, 68)
-    // Describe: body = 'S' + portal name \0 (2 bytes)
-    n = writeBE32(buf, n, 6L)
-    n = writeU8(buf, n, 83)
-    n = writeCStr(buf, n, "")
-    // Execute: all rows (max 0).
-    n = writeU8(buf, n, 69)
-    // Execute: body = portal \0 + max (5 bytes)
-    n = writeBE32(buf, n, 9L)
-    n = writeCStr(buf, n, "")
-    n = writeBE32(buf, n, 0L)
-    // Sync: empty body.
-    n = writeU8(buf, n, 83)
-    n = writeBE32(buf, n, 4L)
-    if (sendAll(r, buf, n).isErr()) {
-        Memory.free(buf)
-        return Err("query send failed")
-    }
-    Memory.free(buf)
-    return readAnswerInto(r, columns, values, nulls)
-}
-
-// Query in the SIMPLE protocol (message 'Q'): a single frame, like libpq's PQexec.
-// Prefer it when there are no $n parameters (the extended protocol adds nothing).
-@unsafe
-pub fun querySimple(r: Reader, sql: String): Result<Answer, String> {
-    val n = 5L + (sql.size() as Long) + 1L
-    val buf = Memory.alloc(n)
-    var w = writeU8(buf, 0L, 81)   // 'Q'
-    w = writeBE32(buf, w, n - 1L)
-    w = writeRaw(buf, w, sql.rawData(), sql.size() as Long)
-    w = writeU8(buf, w, 0)
-    val s = sendAll(r, buf, w)
-    Memory.free(buf)
-    if (s.isErr()) {
-        return Err(s.error())
-    }
-    var columns = mutableListOf<String>()
-    var values = mutableListOf<String>()
-    var nulls = mutableListOf<Bool>()
-    val o = readAnswerInto(r, columns, values, nulls)?
-    return Ok(Answer { columns = columns, values = values, nulls = nulls, rows = o.rows, status = o.status })
-}
-
-// Sends the 'Q' message (simple protocol) then reads into the caller's lists.
-@unsafe
-pub fun readSimpleInto(r: Reader, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
-    val n = 5L + (sql.size() as Long) + 1L
-    val buf = Memory.alloc(n)
-    var w = writeU8(buf, 0L, 81)   // 'Q'
-    w = writeBE32(buf, w, n - 1L)
-    w = writeRaw(buf, w, sql.rawData(), sql.size() as Long)
-    w = writeU8(buf, w, 0)
-    val s = sendAll(r, buf, w)
-    Memory.free(buf)
-    if (s.isErr()) {
-        return Err(s.error())
-    }
-    return readAnswerInto(r, columns, values, nulls)
-}
-
-// Reads the replies until ReadyForQuery ('Z') and accumulates them into the caller's
-// lists. Returns the row count and the CommandComplete tag.
-@unsafe
-pub fun readAnswerInto(r: Reader, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
-    var rows = 0
-    var status = ""
-    var done = false
-    while (!done) {
-        val m = readFrame(r)?
-        val tag = m.tag
-        if (tag == 84) {
-            // 'T' RowDescription
-            val nc = readBE16(m.body, 0L)
-            var cur = 2L
-            var j = 0
-            while (j < nc) {
-                val pr = readCStr(m.body, cur)?
-                columns.add(pr.a)
-                cur += pr.b + 18L
-                j += 1
-            }
-        } else if (tag == 68) {
-            // 'D' DataRow
-            val nc = readBE16(m.body, 0L)
-            var cur = 2L
-            var j = 0
-            while (j < nc) {
-                val l = readBE32(m.body, cur)
-                cur += 4L
-                if (l < 0L) {
-                    values.add("")
-                    nulls.add(true)
-                } else {
-                    // The text protocol guarantees null-free UTF-8 (the session is in
-                    // client_encoding=UTF8): the String is built directly from the read
-                    // buffer, with no intermediate copy.
-                    values.add(stringFrom(Memory.offset(m.body, cur), l))
-                    nulls.add(false)
-                    cur += l
-                }
-                j += 1
-            }
-            rows += 1
-        } else if (tag == 67) {
-            // 'C' CommandComplete
-            val pr = readCStr(m.body, 0L)?
-            status = pr.a
-        } else if (tag == 69) {
-            // 'E' ErrorResponse: drain until ReadyForQuery, then return the error
-            val msg = parseError(m.body, m.len)
-            if (msg.isErr()) {
-                return Err(msg.error())
-            }
-            var empty = false
-            while (!empty) {
-                val z = readFrame(r)?
-                empty = z.tag == 90
-            }
-            return Err(msg.unwrap())
-        } else if (tag == 90) {
-            // 'Z' ReadyForQuery
-            done = true
-        } else {
-            // '1' ParseComplete, '2' BindComplete, 'n' NoData, 'I' EmptyQueryResponse,
-            // 's' PortalSuspended, 'S' ParameterStatus, 'N' NoticeResponse: ignored
-        }
-    }
-    return Ok(Raw { rows = rows, status = status })
-}
-
-// Prepares a named statement server-side (Parse + Sync): reusable afterwards by
-// runPreparedInto (Bind/Execute without re-parsing the SQL on each call).
-@unsafe
-pub fun prepare(r: Reader, name: String, sql: String): Result<Unit, String> {
-    val bodyLen = (name.size() as Long) + 1L + (sql.size() as Long) + 1L + 2L
-    val n = 5L + bodyLen + 5L
-    val buf = Memory.alloc(n)
-    var w = writeU8(buf, 0L, 80)   // 'P'
-    w = writeBE32(buf, w, bodyLen + 4L)
-    w = writeCStr(buf, w, name)
-    w = writeCStr(buf, w, sql)
-    w = writeBE16(buf, w, 0)
-    w = writeU8(buf, w, 83)         // 'S' Sync
-    w = writeBE32(buf, w, 4L)
-    val s = sendAll(r, buf, w)
-    Memory.free(buf)
-    if (s.isErr()) {
-        return Err(s.error())
-    }
-    // Replies: '1' ParseComplete then 'Z'; an 'E' error is returned after the 'Z'.
-    var err = ""
-    var done = false
-    while (!done) {
-        val f = readFrame(r)?
-        if (f.tag == 69) {
-            val msg = parseError(f.body, f.len)
-            if (msg.isOk()) {
-                err = msg.unwrap()
-            }
-        } else if (f.tag == 90) {
-            done = true
-        }
-    }
-    if (err != "") {
-        return Err(err)
-    }
-    return Ok(())
-}
-
-// Runs a prepared statement: Bind(portal, stmt) + [Describe portal] + Execute(portal)
-// + Sync, in a single send. `describe` = read the RowDescription.
-@unsafe
-pub fun runPreparedInto(r: Reader, portal: String, stmt: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
-    // The parameter count is imposed by the prepared statement (the server refuses
-    // otherwise): no checkParams here.
-    var bodyLenB = (portal.size() as Long) + 1L + (stmt.size() as Long) + 1L + 2L + 2L + 2L
-    for (p in params) {
-        if (p != null) {
-            bodyLenB += 4L + (p.size() as Long)
-        } else {
-            bodyLenB += 4L
-        }
-    }
-    val n = 5L + (bodyLenB + 4L) + (if (describe) { 5L + 2L + (portal.size() as Long) } else { 0L }) + 5L + (1L + (portal.size() as Long) + 4L) + 5L
-    val buf = Memory.alloc(n)
-    var w = 0L
-    // Bind
-    w = writeU8(buf, w, 66)
-    w = writeBE32(buf, w, bodyLenB + 4L)
-    w = writeCStr(buf, w, portal)
-    w = writeCStr(buf, w, stmt)
-    w = writeBE16(buf, w, 0)   // parameter formats: all text
-    w = writeBE16(buf, w, params.size())
-    for (p in params) {
-        if (p == null) {
-            w = writeBE32(buf, w, -1L)
-        } else {
-            w = writeBE32(buf, w, p.size() as Long)
-            w = writeRaw(buf, w, p.rawData(), p.size() as Long)
-        }
-    }
-    w = writeBE16(buf, w, 0)   // result formats: all text
-    // Describe the portal (to read the column names)
-    if (describe) {
-        w = writeU8(buf, w, 68)   // 'D'
-        w = writeBE32(buf, w, 6L + (portal.size() as Long))
-        w = writeU8(buf, w, 80)   // 'P': portal
-        w = writeCStr(buf, w, portal)
-    }
-    // Execute: all rows
-    w = writeU8(buf, w, 69)   // 'E'
-    w = writeBE32(buf, w, 9L + (portal.size() as Long))
-    w = writeCStr(buf, w, portal)
-    w = writeBE32(buf, w, 0L)
-    // Sync
-    w = writeU8(buf, w, 83)
-    w = writeBE32(buf, w, 4L)
-    val s = sendAll(r, buf, w)
-    Memory.free(buf)
-    if (s.isErr()) {
-        return Err(s.error())
-    }
-    return readAnswerInto(r, columns, values, nulls)
-}
-
-// Scalar result of readAnswerInto: rows read and the CommandComplete tag.
-pub struct Raw {
-    pub val rows: Int
-    pub val status: String
-}
-
-// Size of the Bind body (unnamed portal and statement, text formats).
-fun paramsSize(params: List<String?>): Long {
-    var t = 8L
-    for (p in params) {
-        if (p != null) {
-            t += 4L + (p.size() as Long)
-        } else {
-            t += 4L
-        }
-    }
-    return t
-}
-
-// Version of the `pgnatif` module (returned here, after the auth/ split).
-pub fun version(): String = "kern-pgnatif 0.1.0"

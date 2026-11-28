@@ -1,0 +1,347 @@
+// Tests de pgnatif.api contre un vrai serveur : la conninfo est lue dans PGNATIF_URL ;
+// sans elle, ces tests ne vérifient rien et réussissent. Chaque test a sa connexion et
+// ses tables TEMP : ils tournent en parallèle sans se gêner. Ils reprennent les
+// scénarios des anciens tests du module `pg` (libpq) du dépôt Kern : requêtes, NULL,
+// paramètres, lecture en bloc, lignes vers structs, transactions, fuites (ASan).
+import testing
+import pgnatif.api
+
+fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+
+// Première cellule du résultat.
+fun scalar(db: api.Connection, sql: String): Result<String, String> {
+    val t = db.read(sql)?
+    return Ok(t.get(0, 0))
+}
+
+@test fun versionText() {
+    testing.assertStartsWith(api.version(), "pgnatif ")
+}
+
+@test fun selectOne(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    val rows = db.query("SELECT 1")?
+    testing.assertEquals(rows.size(), 1)
+    testing.assertEquals(rows.get(0).get(0), "1")
+    testing.assertEquals(rows.get(0).size(), 1)
+    return Ok(())
+}
+
+@test fun rowsAndColumns(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t (id int, name text, note text)")?
+    db.exec("INSERT INTO t VALUES (1, 'pomme', NULL), (2, 'poire', 'mûre')")?
+    val rows = db.query("SELECT id, name, note FROM t ORDER BY id")?
+    testing.assertEquals(rows.size(), 2)
+    val first = copy rows.get(0)
+    testing.assertEquals(first.size(), 3)
+    testing.assertEquals(first.get(0), "1")
+    testing.assertEquals(first.name(1), "name")
+    testing.assertEquals(first.get(2), "", "NULL lu comme chaîne vide par get")
+    testing.assertNull(first.column("note")?, "NULL par column")
+    testing.assertTrue(first.columnIsNull("note")?)
+    testing.assertEquals(rows.get(1).column("note")? ?: "?", "mûre", "texte UTF-8")
+    testing.assertFalse(rows.get(1).columnIsNull("note")?)
+    testing.assertEquals(first.column("absente").error(), "colonne inconnue : absente")
+    return Ok(())
+}
+
+@test fun parametersAreNotInjected(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE u (id serial, name text)")?
+    val evil = "x'); DROP TABLE u; --"
+    db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>("Ada"))?
+    db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>(evil))?
+    val rows = db.query("SELECT name FROM u WHERE name = $1", listOf<String?>(evil))?
+    testing.assertEquals(rows.size(), 1, "la valeur est une donnée, pas du SQL")
+    testing.assertEquals(rows.get(0).get(0), evil)
+    val both = db.query("SELECT name FROM u WHERE name = $1 OR name = $2 ORDER BY id", listOf<String?>("Ada", evil))?
+    testing.assertEquals(both.size(), 2)
+    // NULL sortant (longueur -1 dans le Bind), et $n dans un littéral ignoré
+    db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>(null))?
+    val nulls = db.read("SELECT count(*) FROM u WHERE name IS NULL")?
+    testing.assertEquals(nulls.get(0, 0), "1")
+    val lit = db.query("SELECT '$1' AS text, $1::int AS n", listOf<String?>("9"))?
+    testing.assertEquals(lit.get(0).get(0), "$1")
+    testing.assertEquals(lit.get(0).get(1), "9")
+    // requête écrite en bloc brut
+    val raw = db.query("""
+        SELECT name FROM u WHERE name = $1
+    """.trimIndent(), listOf<String?>("Ada"))?
+    testing.assertEquals(raw.size(), 1)
+    return Ok(())
+}
+
+@test fun readTable(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE tb (id integer, nom text)")?
+    db.exec("INSERT INTO tb VALUES (1, 'Ada'), (2, NULL), (3, 'Bob')")?
+    val t = db.read("SELECT id, nom FROM tb ORDER BY id")?
+    testing.assertEquals("${t.rowCount} x ${t.columnCount()} : ${t.columns}", "3 x 2 : [id, nom]")
+    testing.assertEquals("${t.get(1, 0)}|${t.get(1, 1)}|${t.isNull(1, 1)}", "2||true")
+    testing.assertEquals(t.columnIndex("nom")?, 1)
+    testing.assertEquals(t.columnIndex("age").error(), "colonne inconnue : age")
+    val t2 = db.read("SELECT id FROM tb WHERE id > $1 ORDER BY id", listOf<String?>("2"))?
+    testing.assertEquals("${t2.values}", "[3]")
+    val empty = db.read("SELECT id FROM tb WHERE id < 0")?
+    testing.assertEquals("${empty.rowCount} ${empty.columns}", "0 [id]")
+    return Ok(())
+}
+
+@test fun sqlErrors(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    val e = db.exec("SELEC 1")
+    testing.assertErr(e)
+    testing.assertContains(e.error(), "SELEC")
+    val missing = db.query("SELECT * FROM table_inexistante")
+    testing.assertErr(missing)
+    val m = missing.error()
+    testing.assertContains(m, "table_inexistante")
+    testing.assertContains(m, "(code 42P01)")
+    // La connexion reste utilisable après une erreur.
+    val one = db.query("SELECT 1")?
+    testing.assertEquals(one.size(), 1)
+    return Ok(())
+}
+
+@test fun noLeaks(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    var i = 0
+    while (i < 1000) {
+        val rows = db.query("SELECT 1, 'x'")?
+        testing.assertEquals(rows.get(0).get(0), "1")
+        i += 1
+    }
+    db.exec("CREATE TEMP TABLE tempo (nom text)")?
+    for (k in 0..499) {
+        db.exec("INSERT INTO tempo (nom) VALUES ($1)", listOf<String?>("boucle"))?
+    }
+    val r = db.query("SELECT count(*) FROM tempo WHERE nom = $1", listOf<String?>("boucle"))?
+    testing.assertEquals(r.get(0).get(0), "500")
+    var total = 0
+    for (k in 0..199) {
+        val t = db.read("SELECT g, md5(g::text) FROM generate_series(1, 20) g")?
+        total += t.rowCount
+    }
+    testing.assertEquals(total, 4000)
+    return Ok(())
+}
+
+@test fun preparedAndBytea(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE p (id int PRIMARY KEY, name text)")?
+    db.prepare("ins_p", "INSERT INTO p VALUES ($1, $2)")?
+    db.execPrepared("ins_p", listOf<String?>("6", "prep1"))?
+    db.execPrepared("ins_p", listOf<String?>("7", null))?
+    db.prepare("sel_p", "SELECT id, name FROM p WHERE id = $1")?
+    val t = db.readPrepared("sel_p", listOf<String?>("7"))?
+    testing.assertEquals(t.get(0, 0), "7")
+    testing.assertTrue(t.isNull(0, 1))
+    testing.assertErr(db.execPrepared("ins_p", listOf<String?>("6", "doublon")), "clé dupliquée")
+    testing.assertErr(db.prepare("bad", "SELEC"), "erreur de syntaxe à la préparation")
+    db.exec("CREATE TEMP TABLE b (data bytea)")?
+    db.exec("INSERT INTO b VALUES ($1::bytea)", listOf<String?>("\\x00ff10"))?
+    val rows = db.query("SELECT data FROM b")?
+    val bytes = rows.get(0).getBytes(0)?
+    testing.assertEquals(bytes.size(), 3)
+    testing.assertEquals(bytes.byteAt(1) as Int, 255)
+    return Ok(())
+}
+
+// --- Lignes vers structs (mapping explicite par nom de colonne) ---
+
+struct Client {
+    val id: Int
+    val name: String
+    val age: Int?
+}
+
+fun fromRow(l: api.Row): Result<Client, String> {
+    val idText = l.column("id")? ?: ""
+    val name = l.column("nom")? ?: ""
+    var age: Int? = null
+    val ageText = l.column("age")?
+    if (ageText != null) {
+        age = ageText.toInt()?
+    }
+    return Ok(Client { id = idText.toInt()?, name = name, age = age })
+}
+
+@test fun rowsToStructs(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE clients (id Int, nom Text, age Int)")?
+    db.exec("INSERT INTO clients VALUES (1, 'Ada', 36), (2, 'Bob', NULL)")?
+    var out = ""
+    for (l in db.query("SELECT id, nom, age FROM clients ORDER BY id")?) {
+        val c = fromRow(l)?
+        out = out + "Client(${c.id}, ${c.name}, ${c.age}) "
+    }
+    testing.assertEquals(out, "Client(1, Ada, 36) Client(2, Bob, null) ")
+    val partial = db.query("SELECT id FROM clients")?
+    testing.assertEquals(fromRow(partial.get(0)).error(), "colonne inconnue : nom")
+    return Ok(())
+}
+
+// --- Transactions ---
+
+fun failure(): Result<Unit, String> = Err("annulation demandée")
+
+fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
+    tx.exec("INSERT INTO t23 VALUES ($1)", listOf<String?>(n.toString()))?
+    return Ok(())
+}
+
+@test fun transactionCommitAndRollback(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE acc (id Int, solde Int)")?
+    db.exec("INSERT INTO acc VALUES (1, 100), (2, 0)")?
+    db.transaction({ tx ->
+        tx.exec("UPDATE acc SET solde = solde - 10 WHERE id = 1")?
+        tx.exec("UPDATE acc SET solde = solde + 10 WHERE id = $1", listOf<String?>("2"))?
+        Ok(Unit)
+    })?
+    testing.assertEquals(scalar(db, "SELECT solde FROM acc WHERE id = 2")?, "10", "COMMIT")
+    val r = db.transaction({ tx ->
+        tx.exec("UPDATE acc SET solde = 0 WHERE id = 1")?
+        failure()
+    })
+    testing.assertEquals(r.error(), "annulation demandée", "l'Err du corps est rendu tel quel")
+    val q = db.transaction({ tx ->
+        tx.exec("UPDATE acc SET solde = 0 WHERE id = 1")?
+        tx.exec("UPDATE table_inexistante_23 SET x = 1")?
+        Ok(Unit)
+    })
+    testing.assertContains(q.error(), "table_inexistante_23")
+    testing.assertEquals(scalar(db, "SELECT solde FROM acc WHERE id = 1")?, "90", "ROLLBACK")
+    val t = db.transaction({ tx ->
+        val n = tx.read("SELECT count(*) FROM acc")?
+        testing.assertEquals(n.get(0, 0), "2")
+        Ok(Unit)
+    })
+    testing.assertOk(t)
+    return Ok(())
+}
+
+@test fun transactionIgnoredError(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t23 (id Int, solde Int)")?
+    db.exec("INSERT INTO t23 VALUES (1, 100)")?
+    val r = db.transaction({ tx ->
+        tx.exec("UPDATE t23 SET solde = 0 WHERE id = 1")?
+        val ignored = tx.exec("UPDATE table_inexistante_23 SET x = 1")
+        Ok(Unit)
+    })
+    testing.assertStartsWith(r.error(), "transaction annulée")
+    testing.assertEquals(scalar(db, "SELECT solde FROM t23")?, "100", "pas de faux COMMIT")
+    db.transaction({ tx -> tx.exec("UPDATE t23 SET solde = 7") })?
+    testing.assertEquals(scalar(db, "SELECT solde FROM t23")?, "7")
+    return Ok(())
+}
+
+@test fun transactionNested(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("BEGIN")?
+    testing.assertEquals(db.transaction({ tx -> Ok(Unit) }).error(), "transaction imbriquée refusée en v1 (SAVEPOINT prévu plus tard)", "BEGIN manuel")
+    db.exec("ROLLBACK")?
+    // Depuis l'écriture de `transaction` en Kern, l'imbrication par lambda est refusée à
+    // l'exécution (et non plus à la compilation) : la transaction externe est annulée.
+    val r = db.transaction({ tx ->
+        db.transaction({ tx2 -> Ok(Unit) })?
+        Ok(Unit)
+    })
+    testing.assertStartsWith(r.error(), "transaction imbriquée")
+    db.transaction({ tx -> Ok(Unit) })?
+    return Ok(())
+}
+
+@test fun transactionCommitFailure(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE p23 (id Int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)")?
+    val r = db.transaction({ tx ->
+        tx.exec("INSERT INTO p23 VALUES (1)")?
+        tx.exec("INSERT INTO p23 VALUES (1)")?
+        Ok(Unit)
+    })
+    testing.assertErr(r, "contrainte différée : échec au COMMIT")
+    db.transaction({ tx -> tx.exec("INSERT INTO p23 VALUES (2)") })?
+    testing.assertEquals(scalar(db, "SELECT count(*) FROM p23")?, "1", "connexion réutilisable")
+    return Ok(())
+}
+
+@test fun transactionHelpersAndCaptures(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t23 (id Int)")?
+    var counter = 0
+    val name = "lot23"
+    var seen = ""
+    db.transaction({ tx ->
+        helper(tx, 1)?
+        helper(tx, 2)?
+        counter += 1
+        val l = tx.query("SELECT id FROM t23 WHERE id >= $1 ORDER BY id", listOf<String?>("1"))?
+        seen = "${name} : ${l.size()} lignes"
+        Ok(Unit)
+    })?
+    testing.assertEquals(seen, "lot23 : 2 lignes")
+    val r = db.transaction({ tx ->
+        helper(tx, 3)?
+        if (counter > 0) {
+            return Err("explicite")
+        }
+        Ok(Unit)
+    })
+    testing.assertEquals(r.error(), "explicite")
+    val ignored = db.transaction({ tx -> Ok(Unit) })
+    testing.assertEquals("${counter} ${scalar(db, "SELECT count(*) FROM t23")?}", "1 2")
+    return Ok(())
+}
+
+@test fun earlyClose(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    api.close(own db)?
+    val again = api.connect(url())?
+    testing.assertEquals(scalar(again, "SELECT 2")?, "2")
+    return Ok(())
+}

@@ -1,0 +1,242 @@
+// Tests de pgnatif.session sans vrai serveur : politique `sslmode`, connexion refusée,
+// et robustesse face à un FAUX serveur PostgreSQL (boucle locale, port libre) qui envoie
+// des trames tronquées ou corrompues. Chaque scénario doit rendre un `Err` propre (pas
+// de panique ni d'accès hors trame sous ASan) ; après une erreur bien formée du serveur,
+// la connexion reste utilisable.
+import testing
+import net
+import net.socket
+import pgnatif.api
+import pgnatif.wire
+import pgnatif.session
+
+@test fun sslmodePolicy() {
+    val d = session.policyOf("disable", "")
+    testing.assertFalse(d.probe)
+    val p = session.policyOf("prefer", "")
+    testing.assertTrue(p.probe && !p.required && !p.verify)
+    val r = session.policyOf("require", "")
+    testing.assertTrue(r.required && !r.verify)
+    testing.assertTrue(session.policyOf("require", "ca.pem").verify, "require + sslrootcert : chaîne vérifiée")
+    val ca = session.policyOf("verify-ca", "")
+    testing.assertTrue(ca.verify && !ca.verifyHost)
+    val full = session.policyOf("verify-full", "")
+    testing.assertTrue(full.verify && full.verifyHost)
+}
+
+@test fun connectionRefused() {
+    // Port 1 de la boucle locale : rien n'y écoute.
+    val r = api.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2")
+    testing.assertErr(r)
+    val e = r.error()
+    testing.assertContains(e, "127.0.0.1")
+    testing.assertContains(e, "refused")
+    testing.assertContains(api.connect("ceci n'est pas une conninfo").error(), "conninfo invalide")
+    testing.assertContains(api.connect("host=/pgnatif-absent port=5432 user=kern").error(), "/pgnatif-absent/.s.PGSQL.5432")
+}
+
+// --- Faux serveur ---
+
+@unsafe
+fun readExact(st: Address, n: Long): Bool {
+    val buf = Memory.alloc(if (n > 0L) { n } else { 1L })
+    var got = 0L
+    var ok = true
+    while (ok && got < n) {
+        val r = socket.plainRecv(st, Memory.offset(buf, got), n - got)
+        val k = r.unwrapOr(0L)
+        if (k <= 0L) {
+            ok = false
+        } else {
+            got += k
+        }
+    }
+    Memory.free(buf)
+    return ok
+}
+
+// Lit une trame du client (en-tête de 5 octets, corps ignoré) ; -1 si le client est parti.
+@unsafe
+fun clientTag(st: Address): Int {
+    val hdr = Memory.alloc(5L)
+    var ok = true
+    var got = 0L
+    while (ok && got < 5L) {
+        val r = socket.plainRecv(st, Memory.offset(hdr, got), 5L - got)
+        val k = r.unwrapOr(0L)
+        if (k <= 0L) {
+            ok = false
+        } else {
+            got += k
+        }
+    }
+    val tag = Memory.read<UByte>(hdr, 0L) as Int
+    val total = wire.readBE32(hdr, 1L)
+    Memory.free(hdr)
+    if (!ok || total < 4L || !readExact(st, total - 4L)) {
+        return -1
+    }
+    return tag
+}
+
+// Envoie [n] octets bruts de [buf].
+@unsafe
+fun raw(st: Address, buf: Address, n: Long): Unit {
+    val r = socket.plainSend(st, buf, n)
+}
+
+// Trame [tag] dont le corps est écrit par l'appelant dans [body] ([n] octets) ;
+// [claimed] : longueur annoncée (-1 = la vraie).
+@unsafe
+fun frame(st: Address, tag: Int, body: Address, n: Long, claimed: Long): Unit {
+    val buf = Memory.alloc(5L + n)
+    var w = wire.writeU8(buf, 0L, tag)
+    w = wire.writeBE32(buf, w, if (claimed < 0L) { n + 4L } else { claimed })
+    w = wire.writeRaw(buf, w, body, n)
+    raw(st, buf, w)
+    Memory.free(buf)
+}
+
+@unsafe
+fun ready(st: Address): Unit {
+    val b = Memory.alloc(1L)
+    wire.writeU8(b, 0L, 73)
+    frame(st, 90, b, 1L, -1L)
+    Memory.free(b)
+}
+
+// Sondage SSL -> 'N', StartupMessage lu, AuthenticationOk, ReadyForQuery.
+@unsafe
+fun fakeStartup(st: Address): Bool {
+    if (!readExact(st, 8L)) {
+        return false
+    }
+    val b = Memory.alloc(8L)
+    wire.writeU8(b, 0L, 78)
+    raw(st, b, 1L)
+    val lenOk = socket.plainRecv(st, b, 4L)
+    val len = wire.readBE32(b, 0L)
+    if (lenOk.isErr() || len < 8L || !readExact(st, len - 4L)) {
+        Memory.free(b)
+        return false
+    }
+    wire.writeBE32(b, 0L, 0L)
+    frame(st, 82, b, 4L, -1L)
+    Memory.free(b)
+    ready(st)
+    return true
+}
+
+// Une colonne "n" puis une ligne "1", CommandComplete, ReadyForQuery.
+@unsafe
+fun goodAnswer(st: Address): Unit {
+    val b = Memory.alloc(64L)
+    var k = wire.writeBE16(b, 0L, 1)
+    k = wire.writeCStr(b, k, "n")
+    var i = 0
+    while (i < 18) {
+        k = wire.writeU8(b, k, 0)
+        i += 1
+    }
+    frame(st, 84, b, k, -1L)
+    k = wire.writeBE16(b, 0L, 1)
+    k = wire.writeBE32(b, k, 1L)
+    k = wire.writeU8(b, k, 49)
+    frame(st, 68, b, k, -1L)
+    k = wire.writeCStr(b, 0L, "SELECT 1")
+    frame(st, 67, b, k, -1L)
+    Memory.free(b)
+    ready(st)
+}
+
+// Réponse du scénario [s] à la première requête.
+@unsafe
+fun misbehave(st: Address, s: Int): Unit {
+    val b = Memory.alloc(64L)
+    if (s == 1) {
+        // longueur absurde
+        frame(st, 84, b, 0L, 2147483647L)
+    } else if (s == 2) {
+        // ErrorResponse bien formée puis 'Z' ; la 2e requête est servie normalement
+        var k = wire.writeU8(b, 0L, 67)
+        k = wire.writeCStr(b, k, "57P01")
+        k = wire.writeU8(b, k, 77)
+        k = wire.writeCStr(b, k, "faux serveur : requête refusée")
+        k = wire.writeU8(b, k, 0)
+        frame(st, 69, b, k, -1L)
+        ready(st)
+        if (clientTag(st) == 81) {
+            goodAnswer(st)
+        }
+    } else if (s == 3) {
+        // type inconnu, puis fermeture
+        wire.writeU8(b, 0L, 255)
+        frame(st, 1, b, 1L, -1L)
+    } else if (s == 4) {
+        // DataRow : cellule annoncée de 100 octets dans un corps de 10
+        var k = wire.writeBE16(b, 0L, 1)
+        k = wire.writeBE32(b, k, 100L)
+        k = wire.writeBE32(b, k, 0L)
+        frame(st, 68, b, k, -1L)
+        ready(st)
+    } else if (s == 5) {
+        // RowDescription : nom de colonne sans zéro final
+        var k = wire.writeBE16(b, 0L, 1)
+        k = wire.writeU8(b, k, 120)
+        k = wire.writeU8(b, k, 121)
+        frame(st, 84, b, k, -1L)
+        ready(st)
+    } else if (s == 6) {
+        // longueur négative
+        frame(st, 90, b, 0L, 2L)
+    }
+    // s == 0 : rien, fermeture en plein échange
+    Memory.free(b)
+}
+
+@unsafe
+fun fakeServer(own l: net.TcpListener, count: Int): Unit {
+    var s = 0
+    while (s < count) {
+        val st = net.intoRaw(own l.accept().unwrap())
+        if (fakeStartup(st) && clientTag(st) == 81) {
+            misbehave(st, s)
+        }
+        val closed = socket.stateClose(st)
+        s += 1
+    }
+    net.closeListener(own l).unwrap()
+}
+
+@unsafe
+fun scenario(port: Int, s: Int): String {
+    val db = api.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").unwrap()
+    val r = db.query("SELECT 1")
+    if (r.isOk()) {
+        testing.fail("scénario ${s} : Err attendu")
+    }
+    val msg = r.error()
+    if (s == 2) {
+        testing.assertContains(msg, "faux serveur : requête refusée (code 57P01)")
+        val again = db.query("SELECT 1").unwrap()
+        testing.assertEquals(again.size(), 1, "connexion réutilisable après l'erreur")
+        testing.assertEquals(again.get(0).get(0), "1")
+        testing.assertEquals(again.get(0).name(0), "n")
+    }
+    return msg
+}
+
+@test @unsafe fun corruptedFrames() {
+    val l = net.listen("127.0.0.1", 0).unwrap()
+    val port = l.port()
+    val count = 7
+    val server = spawn { fakeServer(own l, count) }
+    testing.assertContains(scenario(port, 0), "connexion fermée par le serveur")
+    testing.assertContains(scenario(port, 1), "longueur 2147483647")
+    scenario(port, 2)
+    testing.assertContains(scenario(port, 3), "connexion fermée par le serveur", "type inconnu ignoré")
+    testing.assertContains(scenario(port, 4), "DataRow invalide")
+    testing.assertContains(scenario(port, 5), "sans zéro final")
+    testing.assertContains(scenario(port, 6), "longueur 2")
+    server.join()
+}

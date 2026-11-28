@@ -1,0 +1,142 @@
+// pgnatif.session : ouverture d'une session PostgreSQL, comme libpq.
+//
+// - Canal : socket Unix si l'hôte est un dossier (`<dossier>/.s.PGSQL.<port>`), sinon
+//   TCP (`connect_timeout` borne l'établissement).
+// - TLS (TCP seulement) : sondage SSLRequest en octets bruts (8 octets envoyés, 1 octet
+//   lu, rien de plus : un octet injecté avant la poignée de main ne peut pas se glisser
+//   dans le flux chiffré, cf. CVE-2021-23222), puis `net.tls` sur le même descripteur si
+//   le serveur répond 'S'. La politique vient de `sslmode` (voir `policyOf`).
+// - Démarrage et authentification (`pgnatif.auth`) jusqu'au premier ReadyForQuery.
+//
+// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+
+import net
+import net.socket
+import net.tls
+import pgnatif.wire
+import pgnatif.auth
+import pgnatif.conninfo
+
+// Politique TLS d'une connexion TCP.
+pub struct Policy {
+    pub val probe: Bool        // envoyer SSLRequest (false : disable)
+    pub val required: Bool     // refus du serveur ('N') = erreur (require et plus)
+    pub val verify: Bool       // chaîne de certificats vérifiée
+    pub val verifyHost: Bool   // nom d'hôte vérifié dans le certificat
+}
+
+// Politique de libpq pour [sslmode] : `allow`/`prefer` chiffrent si le serveur l'accepte,
+// sans vérifier ; `require` exige le chiffrement (et vérifie la chaîne si `sslrootcert`
+// est donné, comme libpq) ; `verify-ca` vérifie la chaîne ; `verify-full` la chaîne et
+// le nom. `allow` est traité comme `prefer` (libpq essaie d'abord en clair).
+pub fun policyOf(sslmode: String, rootcert: String): Policy {
+    if (sslmode == "disable") {
+        return Policy { probe = false, required = false, verify = false, verifyHost = false }
+    }
+    if (sslmode == "require") {
+        return Policy { probe = true, required = true, verify = !rootcert.isEmpty(), verifyHost = false }
+    }
+    if (sslmode == "verify-ca") {
+        return Policy { probe = true, required = true, verify = true, verifyHost = false }
+    }
+    if (sslmode == "verify-full") {
+        return Policy { probe = true, required = true, verify = true, verifyHost = true }
+    }
+    return Policy { probe = true, required = false, verify = false, verifyHost = false }
+}
+
+// Ouvre le canal et authentifie : rend le bloc de connexion (`pgnatif.wire`), à fermer
+// par `wire.close`.
+@unsafe
+pub fun open(p: conninfo.Params, policy: Policy): Result<Address, String> {
+    val c = channel(p, policy)?
+    var params = mutableListOf<String>()
+    params.add("user")
+    params.add(p.user)
+    params.add("database")
+    params.add(p.database)
+    params.add("client_encoding")
+    params.add("UTF8")
+    if (!p.applicationName.isEmpty()) {
+        params.add("application_name")
+        params.add(p.applicationName)
+    }
+    if (!p.options.isEmpty()) {
+        params.add("options")
+        params.add(p.options)
+    }
+    val h = auth.handshake(c, params, p.user, p.password)
+    if (h.isErr()) {
+        wire.close(c)
+        return Err("connexion au serveur ${where(p)} : ${h.error()}")
+    }
+    return Ok(c)
+}
+
+fun where(p: conninfo.Params): String {
+    if (p.host.startsWith("/")) {
+        return "${p.host}/.s.PGSQL.${p.port}"
+    }
+    return "${p.host}:${p.port}"
+}
+
+// Canal clair ou chiffré, avant le démarrage du protocole.
+@unsafe
+fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
+    if (p.host.startsWith("/")) {
+        // socket Unix : jamais de TLS, comme libpq
+        val s = net.connectUnix("${p.host}/.s.PGSQL.${p.port}").mapErr({ e -> e.message })?
+        return Ok(wire.newConn(net.intoRaw(own s), false))
+    }
+    var opened = if (p.connectTimeout > 0) {
+        net.connectTimeout(p.host, p.port, Duration.fromMillis((p.connectTimeout as Long) * 1000L))
+    } else {
+        net.connect(p.host, p.port)
+    }
+    val tcp = opened.mapErr({ e -> e.message })?
+    val st = net.intoRaw(own tcp)
+    if (!policy.probe) {
+        return Ok(wire.newConn(st, false))
+    }
+    val answer = sslProbe(st)
+    if (answer.isErr()) {
+        val closed = socket.stateClose(st)
+        return Err("connexion au serveur ${where(p)} : ${answer.error()}")
+    }
+    if (answer.unwrap() == 78) {
+        // 'N' : le serveur refuse TLS
+        if (policy.required) {
+            val closed = socket.stateClose(st)
+            return Err("connexion au serveur ${where(p)} : le serveur n'accepte pas TLS (sslmode=${p.sslmode})")
+        }
+        return Ok(wire.newConn(st, false))
+    }
+    val options = tls.TlsOptions { caFile = p.sslrootcert, certFile = p.sslcert, keyFile = p.sslkey, verify = policy.verify, verifyHost = policy.verifyHost }
+    val t = tls.connectWith(own net.fromRaw(st), p.host, options).mapErr({ e -> "connexion au serveur ${where(p)} : ${e.message}" })?
+    return Ok(wire.newConn(tls.intoRaw(own t), true))
+}
+
+// SSLRequest (80877103 = 0x04D2162F) : rend 'S' (83) ou 'N' (78).
+@unsafe
+fun sslProbe(st: Address): Result<Int, String> {
+    val buf = Memory.alloc(8L)
+    wire.writeBE32(buf, wire.writeBE32(buf, 0L, 8L), 80877103L)
+    val s = socket.plainSend(st, buf, 8L)
+    if (s.isErr()) {
+        Memory.free(buf)
+        return Err(s.error().message)
+    }
+    val r = socket.plainRecv(st, buf, 1L)
+    val c = Memory.read<UByte>(buf, 0L) as Int
+    Memory.free(buf)
+    if (r.isErr()) {
+        return Err(r.error().message)
+    }
+    if (r.unwrap() == 0L) {
+        return Err("connexion fermée par le serveur pendant le sondage SSL")
+    }
+    if (c == 83 || c == 78) {
+        return Ok(c)
+    }
+    return Err("réponse inattendue au sondage SSL (${c}) : ce n'est pas un serveur PostgreSQL ?")
+}

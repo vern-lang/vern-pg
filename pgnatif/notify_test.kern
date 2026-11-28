@@ -1,0 +1,63 @@
+// Tests de pgnatif.notify contre un vrai serveur (PGNATIF_URL ; sans elle : rien à
+// vérifier) : LISTEN sur une connexion, NOTIFY depuis une autre ou depuis la même
+// (notification reçue pendant la requête, mise en file), délai d'attente.
+import testing
+import pgnatif.api
+
+fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+
+@test fun listenNotify(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db1 = api.connect(url())?
+    val db2 = api.connect(url())?
+    db1.listen("canal_test")?
+    db2.exec("NOTIFY canal_test, 'bonjour'")?
+    val n = db1.waitNotification()?
+    testing.assertEquals(n.channel, "canal_test")
+    testing.assertEquals(n.payload, "bonjour")
+    testing.assertTrue(n.pid > 0)
+    db2.exec("NOTIFY canal_test")?
+    val n1 = db1.waitNotification()?
+    testing.assertEquals(n1.payload, "")
+    db1.listen("dr\"ôle")?
+    db2.exec("NOTIFY \"dr\"\"ôle\", 'q'")?
+    val n2 = db1.waitNotification()?
+    testing.assertEquals(n2.channel, "dr\"ôle")
+    db1.unlisten("canal_test")?
+    db1.unlisten("dr\"ôle")?
+    return Ok(())
+}
+
+@test fun notificationDuringQuery(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.listen("soi")?
+    // La notification arrive dans la réponse du NOTIFY lui-même : elle est mise en file.
+    db.exec("NOTIFY soi, 'un'")?
+    db.exec("NOTIFY soi, 'deux'")?
+    val n3 = db.waitNotification()?
+    testing.assertEquals(n3.payload, "un")
+    val n4 = db.waitNotification()?
+    testing.assertEquals(n4.payload, "deux")
+    return Ok(())
+}
+
+@test fun waitTimeout(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.listen("silence")?
+    db.setReadTimeout(Duration.fromMillis(200L))?
+    val r = db.waitNotification()
+    testing.assertErr(r)
+    testing.assertContains(r.error(), "délai")
+    db.setReadTimeout(null)?
+    val t = db.read("SELECT 3")?
+    testing.assertEquals(t.get(0, 0), "3", "connexion utilisable après le délai")
+    return Ok(())
+}

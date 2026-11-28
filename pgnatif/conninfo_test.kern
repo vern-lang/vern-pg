@@ -1,0 +1,82 @@
+// Tests de pgnatif.conninfo : formes clé=valeur et URI, erreurs, ~/.pgpass, défauts.
+import testing
+import pgnatif.conninfo
+
+fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absent>")
+
+@test fun keyValue(): Result<Unit, String> {
+    val m = conninfo.parse("host=127.0.0.1 port=5433  dbname = kern user=ada password='mot de \\'passe\\'' sslmode=require")?
+    testing.assertEquals(value(m, "host"), "127.0.0.1")
+    testing.assertEquals(value(m, "port"), "5433")
+    testing.assertEquals(value(m, "dbname"), "kern", "espaces autour de =")
+    testing.assertEquals(value(m, "password"), "mot de 'passe'", "valeur entre apostrophes")
+    testing.assertEquals(value(m, "sslmode"), "require")
+    val e = conninfo.parse("password=a\\ b")?
+    testing.assertEquals(value(e, "password"), "a b", "espace échappé")
+    val empty = conninfo.parse("")?
+    testing.assertEquals(empty.size(), 0)
+    return Ok(())
+}
+
+@test fun keyValueErrors() {
+    val r = conninfo.parse("ceci n'est pas une conninfo")
+    testing.assertErr(r)
+    testing.assertContains(r.error(), "« = » manquant après « ceci »")
+    testing.assertContains(conninfo.parse("color=blue").error(), "option inconnue « color »")
+    testing.assertContains(conninfo.parse("password='abc").error(), "apostrophe non fermée")
+    testing.assertOk(conninfo.parse("keepalives=1 target_session_attrs=any"), "clés de libpq sans effet admises")
+}
+
+@test fun uri(): Result<Unit, String> {
+    val m = conninfo.parse("postgresql://ada:p%40ss%C3%A9@db.example:6543/ventes?sslmode=verify-full&application_name=essai")?
+    testing.assertEquals(value(m, "user"), "ada")
+    testing.assertEquals(value(m, "password"), "p@ssé", "%XX décodés (UTF-8)")
+    testing.assertEquals(value(m, "host"), "db.example")
+    testing.assertEquals(value(m, "port"), "6543")
+    testing.assertEquals(value(m, "dbname"), "ventes")
+    testing.assertEquals(value(m, "sslmode"), "verify-full")
+    testing.assertEquals(value(m, "application_name"), "essai")
+    val v6 = conninfo.parse("postgres://[::1]:5432/kern")?
+    testing.assertEquals(value(v6, "host"), "::1")
+    val sock = conninfo.parse("postgresql://%2Fvar%2Frun%2Fpostgresql/kern")?
+    testing.assertEquals(value(sock, "host"), "/var/run/postgresql")
+    val bare = conninfo.parse("postgresql://")?
+    testing.assertEquals(bare.size(), 0)
+    testing.assertErr(conninfo.parse("postgresql://h/db?x=1"), "option inconnue")
+    testing.assertErr(conninfo.parse("postgresql://h/%zz"), "%XX invalide")
+    return Ok(())
+}
+
+@test fun resolveExplicit(): Result<Unit, String> {
+    val p = conninfo.resolve("host=/tmp/kpg port=55433 user=ada dbname=kern password=x sslmode=disable connect_timeout=3")?
+    testing.assertEquals(p.host, "/tmp/kpg")
+    testing.assertEquals(p.port, 55433)
+    testing.assertEquals(p.user, "ada")
+    testing.assertEquals(p.database, "kern")
+    testing.assertEquals(p.password ?: "?", "x")
+    testing.assertEquals(p.sslmode, "disable")
+    testing.assertEquals(p.connectTimeout, 3)
+    val d = conninfo.resolve("host=h user=ada password=x")?
+    testing.assertEquals(d.database, "ada", "base par défaut : le nom de l'utilisateur")
+    testing.assertContains(conninfo.resolve("host=h user=a port=0").error(), "port « 0 »")
+    testing.assertContains(conninfo.resolve("host=h user=a sslmode=oui").error(), "sslmode « oui »")
+    testing.assertContains(conninfo.resolve("host=h user=a connect_timeout=x").error(), "connect_timeout")
+    testing.assertContains(conninfo.resolve("host=a,b user=a").error(), "plusieurs hôtes")
+    return Ok(())
+}
+
+@test fun pgpass(): Result<Unit, String> {
+    val file = "${getenv("TMPDIR").unwrapOr("/tmp")}/pgnatif-pgpass-test-${getenv("USER").unwrapOr("x")}"
+    File.writeText(file, "# commentaire\nautre:5432:*:ada:non\ndb.example:*:ventes:ada:oui\\:vraiment\nlocalhost:5433:*:*:sock\n").unwrap()
+    testing.assertEquals(conninfo.passwordFromFile(file, "db.example", 6543, "ventes", "ada") ?: "?", "oui:vraiment")
+    testing.assertNull(conninfo.passwordFromFile(file, "db.example", 6543, "autre", "ada"))
+    testing.assertEquals(conninfo.passwordFromFile(file, "/tmp/kpg", 5433, "kern", "bob") ?: "?", "sock", "socket Unix = localhost")
+    testing.assertNull(conninfo.passwordFromFile("/pgnatif-absent/.pgpass", "h", 1, "d", "u"))
+    val p = conninfo.resolve("host=db.example port=6543 dbname=ventes user=ada passfile=${file}")?
+    if (getenv("PGPASSWORD").unwrapOr("").isEmpty()) {
+        testing.assertEquals(p.password ?: "?", "oui:vraiment", "passfile consulté sans mot de passe")
+    }
+    val q = conninfo.resolve("host=db.example port=6543 dbname=ventes user=ada password='' passfile=${file}")?
+    testing.assertEquals(q.password ?: "?", "", "password='' explicite (vide) l'emporte")
+    return Ok(())
+}

@@ -1,0 +1,54 @@
+// Tests de pgnatif.pgcopy contre un vrai serveur (PGNATIF_URL ; sans elle : rien à
+// vérifier) : COPY TO STDOUT, COPY FROM STDIN (dont plus de 32 Ko), erreurs.
+import testing
+import pgnatif.api
+
+fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+
+@test fun copyToStdout(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t_copy (id int, name text)")?
+    db.exec("INSERT INTO t_copy VALUES (1, 'pomme'), (2, 'poire'), (3, NULL)")?
+    val lines = db.copyTo("COPY (SELECT id, name FROM t_copy ORDER BY id) TO STDOUT")?
+    testing.assertEquals("${lines}", "[1\tpomme, 2\tpoire, 3\t\\N]")
+    val none = db.copyTo("COPY (SELECT 1 WHERE false) TO STDOUT")?
+    testing.assertEquals(none.size(), 0)
+    return Ok(())
+}
+
+@test fun copyFromStdin(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t2 (id int, name text)")?
+    testing.assertEquals(db.copyFrom("COPY t2 FROM STDIN", "1\ta\n2\tb\n")?, "COPY 2")
+    // plus de 32 Ko : plusieurs trames CopyData
+    var big = ""
+    for (i in 1..3000) {
+        big = big + "${i}\tligne numéro ${i}\n"
+    }
+    testing.assertTrue(big.size() > 32768)
+    testing.assertEquals(db.copyFrom("COPY t2 FROM STDIN", big)?, "COPY 3000")
+    val t = db.read("SELECT count(*), max(name) FROM t2")?
+    testing.assertEquals(t.get(0, 0), "3002")
+    return Ok(())
+}
+
+@test fun copyErrors(): Result<Unit, String> {
+    if (url().isEmpty()) {
+        return Ok(())
+    }
+    val db = api.connect(url())?
+    db.exec("CREATE TEMP TABLE t3 (id int)")?
+    testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "pas un entier\n").error(), "integer")
+    testing.assertContains(db.copyTo("COPY t3 FROM STDIN").error(), "copyFrom")
+    testing.assertContains(db.copyFrom("SELECT 1", "").error(), "pas un COPY FROM STDIN")
+    testing.assertErr(db.exec("COPY t3 FROM STDIN"), "COPY FROM STDIN par exec : abandonné")
+    val after = db.read("SELECT count(*) FROM t3")?
+    testing.assertEquals(after.get(0, 0), "0", "connexion réutilisable")
+    return Ok(())
+}

@@ -1,0 +1,246 @@
+// pgnatif.query : requêtes du pilote pgnatif, au-dessus de `pgnatif.wire`.
+//
+// - Protocole simple ('Q', comme PQexec de libpq) pour une requête sans paramètre : une
+//   seule trame, plusieurs instructions séparées par `;` admises.
+// - Protocole étendu (Parse/Bind/Describe/Execute/Sync, en un seul envoi) pour une
+//   requête paramétrée : les valeurs passent séparément du texte SQL (aucune injection
+//   possible), en texte ; `null` est le NULL SQL (longueur -1 dans le Bind).
+// - Instructions préparées nommées (Parse + Sync une fois, puis Bind/Execute).
+// - Les réponses s'accumulent dans les listes de l'appelant (noms de colonnes, valeurs
+//   à plat, drapeaux NULL), sans copie intermédiaire. Tout est en texte (format 0).
+//
+// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+
+import pgnatif.wire
+import pgnatif.sqlscan
+
+// Ce que rend une requête en plus des listes : lignes lues et étiquette du dernier
+// CommandComplete (ex. "SELECT 3", "INSERT 0 1").
+pub struct Raw {
+    pub val rows: Int
+    pub val status: String
+}
+
+// Le nombre de $n (hors littéraux et commentaires) doit correspondre à la liste de
+// valeurs : sinon panique (bug du programme, pas une erreur attendue du serveur).
+pub fun checkParams(sql: String, params: List<String?>): Unit {
+    val n = sqlscan.countParams(sql)
+    if (n != params.size()) {
+        panic("la requête contient ${n} référence(s) de paramètre mais la liste de valeurs en a ${params.size()}")
+    }
+}
+
+// Taille des valeurs dans un Bind : longueur (4 octets) + texte, ou -1 seul pour NULL.
+fun valuesSize(params: List<String?>): Long {
+    var t = 0L
+    for (p in params) {
+        if (p != null) {
+            t += 4L + (p.size() as Long)
+        } else {
+            t += 4L
+        }
+    }
+    return t
+}
+
+// Écrit un Bind (portail anonyme, instruction [stmt], tout en texte) à l'octet [n].
+@unsafe
+fun writeBind(buf: Address, n: Long, stmt: String, params: List<String?>): Long {
+    var w = wire.writeU8(buf, n, 66)   // 'B'
+    // corps : portail "" + instruction + formats (0) + valeurs + formats de résultat (0)
+    w = wire.writeBE32(buf, w, 4L + 1L + (stmt.size() as Long) + 1L + 2L + 2L + valuesSize(params) + 2L)
+    w = wire.writeCStr(buf, w, "")
+    w = wire.writeCStr(buf, w, stmt)
+    w = wire.writeBE16(buf, w, 0)
+    w = wire.writeBE16(buf, w, params.size())
+    for (p in params) {
+        if (p == null) {
+            w = wire.writeBE32(buf, w, -1L)
+        } else {
+            w = wire.writeBE32(buf, w, p.size() as Long)
+            w = wire.writeRaw(buf, w, p.rawData(), p.size() as Long)
+        }
+    }
+    return wire.writeBE16(buf, w, 0)
+}
+
+// Describe du portail anonyme ('D', 'P', ""), Execute de toutes ses lignes, puis Sync.
+@unsafe
+fun writeDescribeExecuteSync(buf: Address, n: Long, describe: Bool): Long {
+    var w = n
+    if (describe) {
+        w = wire.writeU8(buf, w, 68)
+        w = wire.writeBE32(buf, w, 6L)
+        w = wire.writeU8(buf, w, 80)
+        w = wire.writeCStr(buf, w, "")
+    }
+    w = wire.writeU8(buf, w, 69)
+    w = wire.writeBE32(buf, w, 9L)
+    w = wire.writeCStr(buf, w, "")
+    w = wire.writeBE32(buf, w, 0L)
+    w = wire.writeU8(buf, w, 83)
+    return wire.writeBE32(buf, w, 4L)
+}
+
+// Requête sans paramètre, protocole simple.
+@unsafe
+pub fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+    wire.sendSimple(c, sql)?
+    return readAnswer(c, columns, values, nulls)
+}
+
+// Requête paramétrée, protocole étendu : Parse (instruction anonyme, types déduits par
+// le serveur), Bind, Describe, Execute, Sync, en un seul envoi.
+@unsafe
+pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+    checkParams(sql, params)
+    val size = 64L + (sql.size() as Long) + valuesSize(params) + 32L
+    val buf = Memory.alloc(size)
+    var w = wire.writeU8(buf, 0L, 80)   // 'P'
+    w = wire.writeBE32(buf, w, 8L + (sql.size() as Long))
+    w = wire.writeCStr(buf, w, "")
+    w = wire.writeCStr(buf, w, sql)
+    w = wire.writeBE16(buf, w, 0)
+    w = writeBind(buf, w, "", params)
+    w = writeDescribeExecuteSync(buf, w, true)
+    val s = wire.sendAll(c, buf, w)
+    Memory.free(buf)
+    s?
+    return readAnswer(c, columns, values, nulls)
+}
+
+// Prépare l'instruction nommée [name] côté serveur (Parse + Sync) : le SQL n'est analysé
+// qu'une fois, `runPrepared` l'exécute ensuite.
+@unsafe
+pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
+    val size = 32L + (name.size() as Long) + (sql.size() as Long)
+    val buf = Memory.alloc(size)
+    var w = wire.writeU8(buf, 0L, 80)
+    w = wire.writeBE32(buf, w, 4L + (name.size() as Long) + 1L + (sql.size() as Long) + 1L + 2L)
+    w = wire.writeCStr(buf, w, name)
+    w = wire.writeCStr(buf, w, sql)
+    w = wire.writeBE16(buf, w, 0)
+    w = wire.writeU8(buf, w, 83)
+    w = wire.writeBE32(buf, w, 4L)
+    val s = wire.sendAll(c, buf, w)
+    Memory.free(buf)
+    s?
+    var columns = mutableListOf<String>()
+    var values = mutableListOf<String>()
+    var nulls = mutableListOf<Bool>()
+    readAnswer(c, columns, values, nulls)?
+    return Ok(())
+}
+
+// Exécute l'instruction préparée [name] (Bind + [Describe] + Execute + Sync, un seul
+// envoi). Le nombre de valeurs est imposé par l'instruction : le serveur refuse sinon.
+@unsafe
+pub fun runPrepared(c: Address, name: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+    val size = 64L + (name.size() as Long) + valuesSize(params) + 32L
+    val buf = Memory.alloc(size)
+    var w = writeBind(buf, 0L, name, params)
+    w = writeDescribeExecuteSync(buf, w, describe)
+    val s = wire.sendAll(c, buf, w)
+    Memory.free(buf)
+    s?
+    return readAnswer(c, columns, values, nulls)
+}
+
+// Lit les réponses jusqu'au ReadyForQuery ('Z') dans les listes de l'appelant. Une
+// erreur du serveur ('E') est rendue après le 'Z' : la connexion reste utilisable.
+@unsafe
+pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+    var rows = 0
+    var status = ""
+    var failure = ""
+    var failed = false
+    var done = false
+    while (!done) {
+        val m = wire.readFrame(c)?
+        val tag = m.tag
+        val body = m.raw()
+        val len = m.len
+        if (tag == 68) {
+            // 'D' DataRow : nombre de colonnes, puis longueur (-1 = NULL) et texte de chacune
+            if (len < 2L) {
+                return Err(corrupt("DataRow"))
+            }
+            val nc = wire.readBE16(body, 0L)
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                if (cur + 4L > len) {
+                    return Err(corrupt("DataRow"))
+                }
+                val l = wire.readBE32(body, cur)
+                cur += 4L
+                if (l < 0L) {
+                    values.add("")
+                    nulls.add(true)
+                } else {
+                    if (cur + l > len) {
+                        return Err(corrupt("DataRow"))
+                    }
+                    values.add(wire.stringFrom(Memory.offset(body, cur), l))
+                    nulls.add(false)
+                    cur += l
+                }
+                j += 1
+            }
+            rows += 1
+        } else if (tag == 84) {
+            // 'T' RowDescription : nom de chaque colonne, suivi de 18 octets de description
+            if (len < 2L) {
+                return Err(corrupt("RowDescription"))
+            }
+            val nc = wire.readBE16(body, 0L)
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                val pr = wire.readCStr(body, cur, len)?
+                columns.add(pr.a)
+                cur += pr.b + 18L
+                if (cur > len) {
+                    return Err(corrupt("RowDescription"))
+                }
+                j += 1
+            }
+        } else if (tag == 67) {
+            // 'C' CommandComplete
+            val tagText = wire.readCStr(body, 0L, len)?
+            status = tagText.a
+        } else if (tag == 69) {
+            // 'E' ErrorResponse : gardé jusqu'au 'Z'
+            if (!failed) {
+                failure = wire.parseError(body, len)?
+                failed = true
+            }
+        } else if (tag == 90) {
+            done = true
+        } else if (tag == 71) {
+            // 'G' CopyInResponse sur une requête ordinaire : COPY ... FROM STDIN s'écrit
+            // avec `copyFrom` ; on termine le flux (CopyFail) pour rester en phase.
+            copyFail(c, "COPY FROM STDIN : utilise `copyFrom`")?
+        }
+        // '1' ParseComplete, '2' BindComplete, 'n' NoData, 'I' EmptyQueryResponse,
+        // 's' PortalSuspended, 'S' ParameterStatus, 'N' NoticeResponse, 'H'/'d'/'c'
+        // (COPY TO STDOUT lu par erreur) : ignorés
+    }
+    if (failed) {
+        return Err(failure)
+    }
+    return Ok(Raw { rows = rows, status = status })
+}
+
+// CopyFail ('f') avec un message : le serveur abandonne le COPY FROM STDIN en cours.
+@unsafe
+pub fun copyFail(c: Address, why: String): Result<Unit, String> {
+    val n = 6L + (why.size() as Long)
+    val buf = Memory.alloc(n)
+    wire.writeCStr(buf, 5L, why)
+    val s = wire.sendFrame(c, buf, n, 102)
+    Memory.free(buf)
+    return s
+}
+
+fun corrupt(what: String): String = "trame ${what} invalide du serveur (tronquée ou corrompue)"
