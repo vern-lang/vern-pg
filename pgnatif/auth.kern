@@ -12,6 +12,13 @@ import crypto.rand
 import encoding.base64
 import pgnatif.wire
 
+// PBKDF2-HMAC-SHA-256 d'OpenSSL (libcrypto, déjà liée pour TLS) : instructions SHA-NI.
+@extern(lib = "crypto")
+fun EVP_sha256(): Address
+
+@extern(lib = "crypto")
+fun PKCS5_PBKDF2_HMAC(pass: Address, passLen: Int, salt: Address, saltLen: Int, iter: Int, digest: Address, keyLen: Int, out: Address): Int
+
 // --- Messages du client ---
 
 // PasswordMessage / réponse SASL ('p') : corps brut de [n] octets.
@@ -163,7 +170,11 @@ fun scramContinue(c: Address, password: String, body: Address, len: Long, state:
     // Clés dérivées (RFC 5802) : salted = PBKDF2(mot de passe, sel, i) ;
     // clientKey = HMAC(salted, "Client Key") ; storedKey = SHA-256(clientKey).
     val salted = Memory.alloc(32L)
-    crypto.pbkdf2Sha256Into(password.rawData(), password.size() as Long, salt.rawData(), salt.size() as Long, iters, salted, 32L)
+    val ok = PKCS5_PBKDF2_HMAC(password.rawData(), password.size(), salt.rawData(), salt.size(), iters, EVP_sha256(), 32, salted)
+    if (ok != 1) {
+        Memory.free(salted)
+        return Err("SCRAM : échec de PBKDF2 (OpenSSL)")
+    }
     val clientKey = Memory.alloc(32L)
     val ck = "Client Key"
     crypto.hmacSha256Into(salted, 32L, ck.rawData(), ck.size() as Long, clientKey)
