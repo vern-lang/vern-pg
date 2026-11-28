@@ -19,6 +19,18 @@ fun EVP_sha256(): Address
 @extern(lib = "crypto")
 fun PKCS5_PBKDF2_HMAC(pass: Address, passLen: Int, salt: Address, saltLen: Int, iter: Int, digest: Address, keyLen: Int, out: Address): Int
 
+// Initialisation paresseuse d'OpenSSL (FIPS, fournisseurs, lecture d'openssl.cnf :
+// ~1,3 ms au premier appel) déclenchée par une dérivation factice d'un tour, pendant que
+// le serveur démarre son processus après le StartupMessage : le calcul SCRAM qui suit ne
+// la paie plus. Même chemin que la vraie dérivation (recherche de SHA-256 comprise).
+@unsafe
+fun warmPbkdf2(): Unit {
+    val out = Memory.alloc(32L)
+    val x = "k"
+    val r = PKCS5_PBKDF2_HMAC(x.rawData(), 1, x.rawData(), 1, 1, EVP_sha256(), 32, out)
+    Memory.free(out)
+}
+
 // --- Messages du client ---
 
 // PasswordMessage / réponse SASL ('p') : corps brut de [n] octets.
@@ -239,6 +251,9 @@ fun scramFinal(body: Address, len: Long, state: Scram): Result<Unit, String> {
 @unsafe
 pub fun handshake(c: Address, params: List<String>, user: String, password: String?): Result<Unit, String> {
     sendStartup(c, params)?
+    if (password != null) {
+        warmPbkdf2()  // pendant l'attente du serveur (SCRAM probable)
+    }
     var state = Scram { nonce = "", bare = "", message = "", salted = Memory.nullAddress() }
     var done = false
     while (!done) {
