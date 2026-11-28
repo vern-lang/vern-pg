@@ -1,0 +1,234 @@
+// Tryout of the pgnatif driver: test vectors for the cryptographic primitives (no
+// server), then real queries if a PostgreSQL server is reachable (variables
+// PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE; defaults: 127.0.0.1:5432, database
+// "postgres", OS user).
+
+import pgnatif
+import pgnatif.api
+import crypto
+import encoding.base64
+import pgnatif.auth
+import pgnatif.wire
+
+// --- Server part: receives the connection on loan (a `linear` resource passed as a
+// parameter is already owned by the caller, who closes it afterwards) ---
+// LISTEN on db, NOTIFY from db2: db2 is borrowed (the ? pass through), it is
+// serverTests that owns and closes the second connection.
+@unsafe
+fun notifyRound(db: api.Connection, db2: api.Connection): Result<Unit, String> {
+    db.listen("test_ch")?
+    db2.exec("NOTIFY test_ch, 'hello'")?
+    val notif = db.waitNotification()?
+    println("NOTIFY : channel=${notif.channel} payload=${notif.payload} pid=${notif.pid}")
+    return Ok(())
+}
+
+fun serverTests(db: api.Connection, host: String, port: Int, user: String, pw: String?, base: String, verify: Bool): Result<Unit, String> {
+    println("connection: ok (${api.version()})")
+
+    // Simple query
+    val r = db.query("SELECT 41 + 1 AS sum, 'ok' AS verdict")?
+    println("simple: ${r.get(0).column("sum").unwrap()} ${r.get(0).column("verdict").unwrap()}")
+
+    // Temporary table, parameters, outgoing NULL
+    db.exec("CREATE TEMP TABLE test_pg (id INTEGER PRIMARY KEY, name TEXT, nullcol TEXT)")?
+    db.exec("INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)", listOf<String?>("1", "apple", "green"))?
+    db.exec("INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)", listOf<String?>("2", "pear", ""))?
+    val t = db.read("SELECT id, name, nullcol FROM test_pg ORDER BY id")?
+    println("table: ${t.rowCount} rows, ${t.columnCount()} columns")
+    println("line1 : ${t.get(0, 1)} ${t.get(0, 2)}")
+    println("line2 : ${t.get(1, 1)} null=${t.isNull(1, 2)}")
+
+    // Outgoing NULL
+    val nullRead = db.query("SELECT NULL AS nothing")?
+    println("null: ${nullRead.get(0).column("nothing").unwrap() == null}")
+
+    // Incoming NULL (null parameter sent to Bind, length -1)
+    db.exec("INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)", listOf<String?>("5", "none", null))?
+    val tNull = db.read("SELECT id, nullcol FROM test_pg WHERE id = 5")?
+    println("null parameter: id=${tNull.get(0, 0)} null=${tNull.isNull(0, 1)}")
+
+    // Transaction: COMMIT
+    db.exec("BEGIN")?
+    db.exec("INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)", listOf<String?>("3", "kiwi", ""))?
+    db.exec("COMMIT")?
+    val afterCommit = db.read("SELECT count(*) AS n FROM test_pg")?
+    println("after COMMIT: ${afterCommit.get(0, 0)} rows")
+
+    // Transaction: ROLLBACK
+    db.exec("BEGIN")?
+    db.exec("INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)", listOf<String?>("4", "mango", ""))?
+    db.exec("ROLLBACK")?
+    val afterRollback = db.read("SELECT count(*) AS n FROM test_pg")?
+    println("after ROLLBACK: ${afterRollback.get(0, 0)} rows")
+
+    // SQL error: the server message comes through the Err
+    val broken = db.query("SELECT * FROM table_absolument_absente")
+    if (broken.isErr()) {
+        println("error: ${broken.error()}")
+    } else {
+        return Err("the broken query should have failed")
+    }
+
+    // Named prepared statement, reused twice
+    db.prepare("ins_test", "INSERT INTO test_pg (id, name, nullcol) VALUES ($1, $2, $3)")?
+    db.execPrepared("ins_test", listOf<String?>("6", "prep1", null))?
+    db.execPrepared("ins_test", listOf<String?>("7", "prep2", "x"))?
+    db.prepare("sel_test", "SELECT id, name FROM test_pg WHERE id = $1")?
+    val prep = db.readPrepared("sel_test", listOf<String?>("6"))?
+    val countPrep = db.read("SELECT count(*) AS n FROM test_pg WHERE name LIKE 'prep%'")?
+    println("prepared: ${countPrep.get(0, 0)} inserted, prepared read id=${prep.get(0, 0)} name=${prep.get(0, 1)}")
+
+    // The connection remains usable after an error
+    val afterError = db.query("SELECT 7 AS seven")?
+    println("after error: ${afterError.get(0).column("seven").unwrap()}")
+
+    // $n in a string literal: ignored by the parameter counter
+    val lit = db.query("SELECT '$1' AS text, $1::int AS n", listOf<String?>("9"))?
+    println("literal $1: text=${lit.get(0).get(0)} n=${lit.get(0).get(1)}")
+
+    // bytea: inserted as hex, read back as text "\x..." then decoded to Bytes
+    db.exec("CREATE TEMP TABLE t_bytes (id INTEGER PRIMARY KEY, data BYTEA)")?
+    db.exec("INSERT INTO t_bytes (id, data) VALUES ($1, $2::bytea)", listOf<String?>("1", "\\x00ff10"))?
+    val j = db.query("SELECT data FROM t_bytes WHERE id = 1")?
+    val b = j.get(0).getBytes(0)?
+    println("bytea: ${b.size()} bytes, [0]=${b.byteAt(0)} [1]=${b.byteAt(1)} [2]=${b.byteAt(2)}")
+
+    // COPY TO STDOUT then FROM STDIN
+    db.exec("CREATE TEMP TABLE t_copy (id INTEGER, name TEXT)")?
+    db.exec("INSERT INTO t_copy VALUES (1, 'one'), (2, 'two')")?
+    val lines = db.copyTo("COPY (SELECT id, name FROM t_copy ORDER BY id) TO STDOUT")?
+    println("COPY TO: ${lines.size()} lines, [0]=${lines.get(0)}")
+    val tag = db.copyFrom("COPY t_copy FROM STDIN", "3\tthree\n")?
+    val count = db.read("SELECT count(*) AS n FROM t_copy")?
+    println("COPY FROM : ${tag}, total=${count.get(0, 0)}")
+
+    // LISTEN / NOTIFY on a second connection
+    val db2 = api.connect(host, port, user, pw, base, verify)?
+    val rn = notifyRound(db, db2)
+    val f2 = api.close(own db2)
+    if (rn.isErr()) {
+        return Err(rn.error())
+    }
+    f2?
+    return Ok(())
+}
+
+@unsafe
+fun main(): Result<Unit, String> {
+    // --- Test vectors without a server (MD5, SHA-256, HMAC, PBKDF2, base64) ---
+    val empty = ""
+    val h1 = auth.md5Hex(empty.rawData(), 0L)
+    if (h1 != "d41d8cd98f00b204e9800998ecf8427e") {
+        return Err("md5(\"\") = ${h1}")
+    }
+    val abc = "abc"
+    val h2 = auth.md5Hex(abc.rawData(), 3L)
+    if (h2 != "900150983cd24fb0d6963f7d28e17f72") {
+        return Err("md5(\"abc\") = ${h2}")
+    }
+    val sha = Memory.alloc(32L)
+    crypto.sha256Into(abc.rawData(), 3L, sha)
+    // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad -> base64
+    val h3 = base64.encodeRaw(sha, 32L)
+    if (h3 != "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=") {
+        return Err("sha256(\"abc\") (base64) = ${h3}")
+    }
+    crypto.sha256Into(empty.rawData(), 0L, sha)
+    val h4 = base64.encodeRaw(sha, 32L)
+    if (h4 != "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") {
+        return Err("sha256(\"\") (base64) = ${h4}")
+    }
+    // HMAC-SHA-256: RFC 4231 test vector no. 1 (20-byte key 0x0b, data "Hi There")
+    val key = Memory.alloc(20L)
+    var i = 0
+    while (i < 20) {
+        Memory.write<UByte>(key, i as Long, own 11)
+        i += 1
+    }
+    val greeting = "Hi There"
+    crypto.hmacSha256Into(key, 20L, greeting.rawData(), 8L, sha)
+    val h5 = base64.encodeRaw(sha, 32L)
+    if (h5 != "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c=") {
+        return Err("hmac rfc4231 n1 (base64) = ${h5}")
+    }
+    // PBKDF2-HMAC-SHA-256 ("password", salt "salt"): reference vectors
+    val salt = "salt"
+    val dk = Memory.alloc(32L)
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 1, dk, 32L)
+    // c=1: official vector (120fb6cffcf8b32c...) — and U1 = HMAC(password, salt || 1)
+    val h0 = base64.encodeRaw(dk, 32L)
+    if (h0 != "Eg+2z/z4syxD5yJSVsT4N6hlSMkszDVICAWYfLcL4Xs=") {
+        return Err("pbkdf2 c=1 (base64) = ${h0}")
+    }
+    val u1 = Memory.alloc(32L)
+    val input = Memory.alloc(8L)
+    var e = 0L
+    e = wire.writeRaw(input, e, salt.rawData(), 4L)
+    e = wire.writeU8(input, e, 0)
+    e = wire.writeU8(input, e, 0)
+    e = wire.writeU8(input, e, 0)
+    e = wire.writeU8(input, e, 1)
+    crypto.hmacSha256Into("password".rawData(), 8L, input, 8L, u1)
+    val h6 = base64.encodeRaw(dk, 32L)
+    if (h6 != base64.encodeRaw(u1, 32L)) {
+        Memory.free(input)
+        Memory.free(u1)
+        return Err("pbkdf2 c=1 inconsistent with HMAC: ${h6}")
+    }
+    Memory.free(input)
+    Memory.free(u1)
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 2, dk, 32L)
+    val h7 = base64.encodeRaw(dk, 32L)
+    if (h7 != "rk0Mla9rRtMtCt/5KPBt0CowP47zwlHf1uLYWpVHTEM=") {
+        return Err("pbkdf2 c=2 (base64) = ${h7}")
+    }
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 4096, dk, 32L)
+    val h8 = base64.encodeRaw(dk, 32L)
+    if (h8 != "xeR41ZKIyEGqUw22hFxMjZYok6ABzk4RpJY4c6qYE0o=") {
+        return Err("pbkdf2 c=4096 (base64) = ${h8}")
+    }
+    // Base64 round trip
+    val raw = Memory.alloc(5L)
+    var b = 0
+    while (b < 5) {
+        Memory.write<UByte>(raw, b as Long, own ((b * 37) as UByte))
+        b += 1
+    }
+    val code = base64.encodeRaw(raw, 5L)
+    val decoded = Memory.alloc(8L)
+    val n = auth.base64DecodeInto(code, decoded)
+    if (n != 5L || base64.encodeRaw(decoded, 5L) != code) {
+        return Err("base64 round trip: ${code} -> ${n} bytes")
+    }
+    Memory.free(raw)
+    Memory.free(decoded)
+    Memory.free(sha)
+    Memory.free(key)
+    Memory.free(dk)
+    println("crypto : ok")
+
+    // --- PostgreSQL server (if reachable) ---
+    val host = getenv("PGHOST").unwrapOr("127.0.0.1")
+    val port = getenv("PGPORT").unwrapOr("5432").toInt().unwrapOr(5432)
+    val user = getenv("PGUSER").unwrapOr(getenv("USER").unwrapOr("postgres"))
+    val password = getenv("PGPASSWORD").unwrapOr("")
+    val base = getenv("PGDATABASE").unwrapOr("postgres")
+    val pw: String? = if (password == "") { null } else { password }
+
+    // PGSSLVERIFY=0: TLS without certificate verification (local self-signed dev,
+    // equivalent to sslmode=require); default 1 = certificate verified (verify-full).
+    val verify = getenv("PGSSLVERIFY").unwrapOr("1") != "0"
+    val db = api.connect(host, port, user, pw, base, verify)?
+    val r = serverTests(db, host, port, user, pw, base, verify)
+    if (r.isErr()) {
+        val f = api.close(own db)
+        return Err(r.error())
+    }
+    val f2 = api.close(own db)
+    if (f2.isErr()) {
+        return Err(f2.error())
+    }
+    println("close: ok")
+    return Ok(())
+}

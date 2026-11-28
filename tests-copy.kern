@@ -1,0 +1,144 @@
+// tests-copy.kern: tests of the COPY protocol (CopyOut / CopyIn) against a real
+// PostgreSQL server (trust auth, no password):
+//
+//   PGPORT=5441 PGUSER=kern PGDATABASE=postgres kern run --asan tests-copy.kern
+//
+// The COPY module (pgnatif/copy.kern, re-exported in pgnatif/pgcopy.kern) is exposed
+// by the API: `db.copyTo(sql)` returns the lines of a "COPY ... TO STDOUT" and
+// `db.copyFrom(sql, data)` sends the data of a "COPY ... FROM STDIN".
+//
+// - copyTo on a "COPY ... TO STDOUT": temp table, 3 rows inserted by parameterized
+//   exec, then exact content read via COPY (tab separator).
+// - copyFrom on a "COPY ... FROM STDIN": tag "COPY 2", then count = 2.
+// - copyFrom with more than 32 KB of data (split into several 'd' frames).
+// - error: copyTo on a "COPY ... FROM STDIN" returns Err, connection still valid.
+//
+// Each test function returns its failure count (helper `check`); main prints
+// "copy : N failure(s)" and returns Err if N > 0.
+
+import pgnatif.api
+
+// Checks a property; returns 1 on failure (printed), 0 otherwise.
+fun check(what: String, ok: Bool): Int {
+    if (!ok) {
+        println("FAIL ${what}")
+        return 1
+    }
+    return 0
+}
+
+// Checks equality of two strings (both are printed on failure).
+fun checkEqual(what: String, got: String, expected: String): Int {
+    if (got != expected) {
+        println("FAIL ${what}: got \"${got}\", expected \"${expected}\"")
+        return 1
+    }
+    return 0
+}
+
+// COPY ... TO STDOUT: 3 rows inserted by parameterized exec, exact content read via COPY.
+@unsafe
+fun testCopyToStdout(db: api.Connection): Result<Int, String> {
+    var failures = 0
+    db.exec("CREATE TEMP TABLE t_copy (id INTEGER PRIMARY KEY, name TEXT)")?
+    db.exec("INSERT INTO t_copy (id, name) VALUES ($1, $2)", listOf<String?>("1", "apple"))?
+    db.exec("INSERT INTO t_copy (id, name) VALUES ($1, $2)", listOf<String?>("2", "pear"))?
+    db.exec("INSERT INTO t_copy (id, name) VALUES ($1, $2)", listOf<String?>("3", "kiwi"))?
+    val res = db.copyTo("COPY (SELECT id, name FROM t_copy ORDER BY id) TO STDOUT")
+    if (res.isErr()) {
+        println("FAIL copyTo: ${res.error()}")
+        return Ok(1)
+    }
+    val lines = res.unwrap()
+    failures += check("copyTo returns 3 lines", lines.size() == 3)
+    if (lines.size() == 3) {
+        // the default separator of the COPY text format is a tab
+        failures += checkEqual("copyTo line 0", lines.get(0), "1\tapple")
+        failures += checkEqual("copyTo line 1", lines.get(1), "2\tpear")
+        failures += checkEqual("copyTo line 2", lines.get(2), "3\tkiwi")
+    }
+    return Ok(failures)
+}
+
+// COPY ... FROM STDIN: tag "COPY 2", then count(*) = 2 and content read back.
+@unsafe
+fun testCopyFromStdin(db: api.Connection): Result<Int, String> {
+    var failures = 0
+    db.exec("CREATE TEMP TABLE t2_copy (id INTEGER, name TEXT)")?
+    val res = db.copyFrom("COPY t2_copy FROM STDIN", "1\ta\n2\tb\n")
+    if (res.isErr()) {
+        println("FAIL copyFrom: ${res.error()}")
+        return Ok(1)
+    }
+    failures += checkEqual("copyFrom CommandComplete tag", res.unwrap(), "COPY 2")
+    val t = db.read("SELECT count(*) AS n FROM t2_copy")?
+    failures += checkEqual("copyFrom count(*)", t.get(0, 0), "2")
+    val t2 = db.read("SELECT id, name FROM t2_copy ORDER BY id")?
+    failures += check("copyFrom 2 rows read back", t2.rowCount == 2)
+    if (t2.rowCount == 2) {
+        failures += checkEqual("copyFrom line 0", t2.get(0, 0) + "\t" + t2.get(0, 1), "1\ta")
+        failures += checkEqual("copyFrom line 1", t2.get(1, 0) + "\t" + t2.get(1, 1), "2\tb")
+    }
+    return Ok(failures)
+}
+
+// COPY ... FROM STDIN with more than 32 KB of data: several 'd' frames sent.
+@unsafe
+fun testCopyFromBig(db: api.Connection): Result<Int, String> {
+    var failures = 0
+    db.exec("CREATE TEMP TABLE t3_copy (id INTEGER, name TEXT)")?
+    var parts = mutableListOf<String>()
+    var i = 1
+    while (i <= 10000) {
+        parts.add("${i}\tx")
+        i += 1
+    }
+    val data = parts.joinToString("\n") + "\n"   // ~69 KB: split into 3 'd' frames
+    val res = db.copyFrom("COPY t3_copy FROM STDIN", data)
+    if (res.isErr()) {
+        println("FAIL copyFrom big volume: ${res.error()}")
+        return Ok(1)
+    }
+    failures += checkEqual("copyFrom big volume tag", res.unwrap(), "COPY 10000")
+    val t = db.read("SELECT count(*) AS n FROM t3_copy")?
+    failures += checkEqual("copyFrom big volume count(*)", t.get(0, 0), "10000")
+    return Ok(failures)
+}
+
+// Error: copyTo on a "COPY ... FROM STDIN" returns Err (and the connection stays valid).
+@unsafe
+fun testCopyToFromStdinError(db: api.Connection): Result<Int, String> {
+    var failures = 0
+    val res = db.copyTo("COPY t_copy FROM STDIN")
+    failures += check("copyTo on FROM STDIN returns Err", res.isErr())
+    if (res.isErr()) {
+        println("  (message: ${res.error()})")
+    }
+    // the connection remains usable after the error
+    val again = db.query("SELECT 1 AS one")?
+    failures += check("connection usable after the error", again.get(0).get(0) == "1")
+    return Ok(failures)
+}
+
+// All the logic here: `db` is borrowed (linear resource), main closes the connection.
+@unsafe
+fun run(db: api.Connection): Result<Unit, String> {
+    var failures = 0
+    failures += testCopyToStdout(db)?
+    failures += testCopyFromStdin(db)?
+    failures += testCopyFromBig(db)?
+    failures += testCopyToFromStdinError(db)?
+    println("copy : ${failures} failure(s)")
+    if (failures > 0) {
+        return Err("${failures} test(s) failed")
+    }
+    return Ok(())
+}
+
+@unsafe
+fun main(): Result<Unit, String> {
+    val db = api.connect("127.0.0.1", 5441, "kern", null, "postgres")?
+    val r = run(db)
+    api.close(own db)?
+    return r
+}

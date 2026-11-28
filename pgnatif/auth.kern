@@ -1,0 +1,382 @@
+// pgnatif.auth: startup and authentication of protocol v3 (SSL probe, Startup,
+// PasswordMessage/SASL, md5, full SCRAM-SHA-256), on top of `wire.sendFrame`.
+
+import net
+import net.socket
+import crypto
+import crypto.rand
+import encoding.base64
+import pgnatif.wire
+
+// --- Startup and authentication ---
+
+// SSLRequest probe (80877103 = 0x04D2162F): the server replies 'S' (TLS required) or 'N'.
+@unsafe
+pub fun sslProbe(st: Address): Result<Int, String> {
+    val buf = Memory.alloc(8L)
+    var n = 0L
+    n = wire.writeBE32(buf, n, 8L)
+    n = wire.writeBE32(buf, n, 80877103L)
+    val s = socket.plainSend(st, buf, n)
+    if (s.isErr()) {
+        Memory.free(buf)
+        return Err(s.error().message)
+    }
+    val reply = Memory.alloc(1L)
+    val r = wire.readExact(st, reply, 1L)
+    if (r.isErr()) {
+        Memory.free(reply)
+        Memory.free(buf)
+        return Err(r.error())
+    }
+    val c = Memory.read<UByte>(reply, 0L) as Int
+    Memory.free(reply)
+    Memory.free(buf)
+    if (c == 83 || c == 78) {
+        return Ok(c)   // 'S' = TLS accepted/required, 'N' = cleartext
+    }
+    return Err("unexpected SSL probe response (${c})")
+}
+
+// Message 'p' (PasswordMessage / SASL): raw body.
+@unsafe
+fun sendRaw(r: wire.Reader, body: Address, n: Long): Result<Unit, String> {
+    val buf = Memory.alloc(n + 5L)
+    var m = 5L
+    m = wire.writeRaw(buf, m, body, n)
+    val e = wire.sendFrame(r, buf, m, 112)
+    Memory.free(buf)
+    return e
+}
+
+// PasswordMessage ('p'): the password is a \0-terminated string.
+@unsafe
+fun sendPassword(r: wire.Reader, text: String): Result<Unit, String> {
+    val n = text.size() as Long
+    val buf = Memory.alloc(n + 6L)
+    var m = 5L
+    m = wire.writeRaw(buf, m, text.rawData(), n)
+    m = wire.writeU8(buf, m, 0)
+    val e = wire.sendFrame(r, buf, m, 112)
+    Memory.free(buf)
+    return e
+}
+
+// Sends the StartupMessage (protocol 3.0): user, database, client_encoding=UTF8.
+@unsafe
+// StartupMessage: no type byte — length, version (3.0 = 196608), parameters,
+// then the lone \0 that ends the list; the whole packet goes out in a single send.
+fun sendStartup(r: wire.Reader, user: String, database: String): Result<Unit, String> {
+    val buf = Memory.alloc(1024L)
+    var n = 4L    // the length (4 bytes), filled in at the end; then version 3.0
+    n = wire.writeBE32(buf, n, 196608L)
+    n = wire.writeCStr(buf, n, "user")
+    n = wire.writeCStr(buf, n, user)
+    n = wire.writeCStr(buf, n, "database")
+    n = wire.writeCStr(buf, n, database)
+    n = wire.writeCStr(buf, n, "client_encoding")
+    n = wire.writeCStr(buf, n, "UTF8")
+    n = wire.writeU8(buf, n, 0)   // the lone \0 that ends the parameter list
+    // The length = the whole packet (bytes 0..4, big-endian) — no type byte.
+    wire.writeBE32(buf, 0L, n)
+    val e = wire.sendAll(r, buf, n)
+    Memory.free(buf)
+    if (e.isErr()) {
+        return Err(e.error())
+    }
+    return Ok(())
+}
+
+// 24 random bytes from the kernel (std `crypto.rand`), in base64 (the SCRAM client nonce).
+@unsafe
+pub fun scramNonce(): String = base64.encode(rand.bytes(24))
+
+// MD5 (std `crypto`) of the concatenation p || q, as 32 lowercase hex digits (the
+// server's md5 authentication hashes password + user, then hash + salt). pub for tests.
+@unsafe
+pub fun md5Hex2(p: Address, n: Long, q: Address, m: Long): String {
+    val buf = Memory.alloc(if (n + m > 0L) { n + m } else { 1L })
+    if (n > 0L) { Memory.move(buf, p, n) }
+    if (m > 0L) { Memory.move(Memory.offset(buf, n), q, m) }
+    val out = Memory.alloc(16L)
+    crypto.md5Into(buf, n + m, out)
+    Memory.free(buf)
+    return socket.bytesOwn(out, 16L).hex()   // bytesOwn takes ownership of `out`
+}
+
+@unsafe
+pub fun md5Hex(p: Address, n: Long): String = md5Hex2(p, n, Memory.nullAddress(), 0L)
+
+// Decodes standard base64 into [out] (large enough); number of bytes, or -1 if invalid.
+@unsafe
+pub fun base64DecodeInto(s: String, out: Address): Long {
+    val r = base64.decode(s)
+    if (r.isErr()) {
+        return -1L
+    }
+    val b = r.unwrap()
+    val n = b.size() as Long
+    if (n > 0L) { Memory.move(out, b.rawData(), n) }
+    return n
+}
+
+// Concatenates three byte strings into a fresh block (the SCRAM AuthMessage).
+@unsafe
+fun concat3(p: Address, n: Long, q: Address, m: Long, r: Address, k: Long): Address {
+    val buf = Memory.alloc(n + m + k)
+    if (n > 0L) { Memory.move(buf, p, n) }
+    if (m > 0L) { Memory.move(Memory.offset(buf, n), q, m) }
+    if (k > 0L) { Memory.move(Memory.offset(buf, n + m), r, k) }
+    return buf
+}
+
+// SCRAM field: value after `key=` up to the next `,` (or the end). pub for tests.
+pub fun scramField(msg: String, key: String): String? {
+    for (part in msg.split(",")) {
+        if (part.startsWith("${key}=")) {
+            return part.substring(key.size() + 1, part.size())
+        }
+    }
+    val nullVal: String? = null
+    return nullVal
+}
+
+// SCRAM state between the 'R' frames of codes 10, 11 and 12 (they arrive in order):
+// client nonce, client-first-message-bare, decoded salt, iteration count.
+pub struct Scram {
+    pub val nonce: String
+    pub val bare: String
+    val salt: Address    // decoded salt block, freed automatically
+    pub val saltLen: Long
+    pub val iters: Int
+}
+
+pub @drop fun Scram.close(): Unit {
+    if (!this.salt.isNull()) {
+        Memory.free(this.salt)
+    }
+}
+
+// AuthMessage between steps 11 and 12: the block and its length (freed by @drop).
+pub struct Auth {
+    val message: String    // AuthMessage (freed by the String reference counter)
+    pub val len: Long
+    val salted: Address    // derived salted password (32 bytes), for the final check
+}
+
+pub @drop fun Auth.close(): Unit {
+    Memory.free(this.salted)
+}
+
+// First SCRAM step: the server proposes its mechanisms ('R' frame, code 10). We
+// only accept SCRAM-SHA-256; send the SASLInitialResponse (gs2 "n,,").
+@unsafe
+fun scramStart(r: wire.Reader, body: Address, len: Long): Result<Scram, String> {
+    var cur = 0L
+    var found = false
+    while (cur < len) {
+        val pr = wire.readCStr(body, cur)?
+        cur += pr.b
+        if (pr.a == "SCRAM-SHA-256") {
+            found = true
+        } else if (pr.a == "") {
+            cur = len
+        }
+    }
+    if (!found) {
+        return Err("server does not offer SCRAM-SHA-256 (mechanism unsupported in v1)")
+    }
+    val nonce = scramNonce()
+    val bare = "n=,r=${nonce}"
+    // SASLInitialResponse (tag 'p'): mechanism \0, length of the
+    // client-initial-message, then gs2-header + client-first-message-bare.
+    val init = "n,,${bare}"
+    val size = 5L + 13L + 1L + 4L + (init.size() as Long)
+    val buf = Memory.alloc(size)
+    var n = 5L   // the tag and the length (1..5) are set by sendFrame
+    n = wire.writeCStr(buf, n, "SCRAM-SHA-256")
+    n = wire.writeBE32(buf, n, init.size() as Long)
+    n = wire.writeRaw(buf, n, init.rawData(), init.size() as Long)
+    val r = wire.sendFrame(r, buf, size, 112)
+    Memory.free(buf)
+    if (r.isErr()) {
+        return Err(r.error())
+    }
+    return Ok(Scram { nonce = nonce, bare = bare, salt = Memory.nullAddress(), saltLen = 0L, iters = 0 })
+}
+
+@unsafe
+fun cstrOf(s: String): Address {
+    val n = s.size() as Long
+    val buf = Memory.alloc(n)
+    Memory.move(buf, s.rawData(), n)
+    return buf
+}
+
+// SCRAM continuation: the server sends r=, s=, i= ('R' frame, code 11). Computes the
+// client proof and sends it; returns the AuthMessage (for the final signature check).
+@unsafe
+fun scramContinue(r: wire.Reader, password: String, body: Address, len: Long, state: Scram): Result<Auth, String> {
+    val first = socket.textAt(body, len)?
+    var serverNonce = ""
+    var saltB64 = ""
+    var iters = 4096
+    for (part in first.split(",")) {
+        if (part.startsWith("r=")) {
+            serverNonce = part.substring(2, part.size())
+        } else if (part.startsWith("s=")) {
+            saltB64 = part.substring(2, part.size())
+        } else if (part.startsWith("i=")) {
+            iters = part.substring(2, part.size()).toInt().unwrapOr(4096)
+        }
+    }
+    if (!serverNonce.startsWith(state.nonce)) {
+        return Err("SCRAM: server nonce does not extend the client nonce")
+    }
+    val decoded = base64.decode(saltB64)
+    if (decoded.isErr()) {
+        return Err("SCRAM: unreadable server salt")
+    }
+    val salt = decoded.unwrap()
+    if (salt.size() == 0) {
+        return Err("SCRAM: empty server salt")
+    }
+    // Derived keys (RFC 5802): salted = PBKDF2(password, salt, iters) ;
+    // clientKey = HMAC(salted, "Client Key") ; storedKey = SHA-256(clientKey).
+    val salted = Memory.alloc(32L)
+    crypto.pbkdf2Sha256Into(password.rawData(), password.size() as Long, salt.rawData(), salt.size() as Long, iters, salted, 32L)
+    val clientKey = Memory.alloc(32L)
+    val serverKey = Memory.alloc(32L)
+    val ck = "Client Key"
+    val sk = "Server Key"
+    crypto.hmacSha256Into(salted, 32L, ck.rawData(), ck.size() as Long, clientKey)
+    crypto.hmacSha256Into(salted, 32L, sk.rawData(), sk.size() as Long, serverKey)
+    val storedKey = Memory.alloc(32L)
+    crypto.sha256Into(clientKey, 32L, storedKey)
+    // AuthMessage (RFC 5802): client-first-bare + "," + server-first + "," +
+    // client-final-without-proof.
+    val withoutProof = "c=biws,r=${serverNonce}"
+    val authMessage = "${state.bare},${first},${withoutProof}"
+    val authLen = authMessage.size() as Long
+    val signature = Memory.alloc(32L)
+    crypto.hmacSha256Into(storedKey, 32L, authMessage.rawData(), authLen, signature)
+    val proof = Memory.alloc(32L)
+    var i = 0L
+    while (i < 32L) {
+        val x = Memory.read<UByte>(clientKey, i) as Int
+        val y = Memory.read<UByte>(signature, i) as Int
+        Memory.write<UByte>(proof, i, own ((x xor y) as UByte))
+        i += 1L
+    }
+    val final = "${withoutProof},p=${base64.encodeRaw(proof, 32L)}"
+    val r = sendRaw(r, final.rawData(), final.size() as Long)
+    Memory.free(proof)
+    Memory.free(signature)
+    Memory.free(storedKey)
+    Memory.free(serverKey)
+    Memory.free(clientKey)
+    // `salted` is transferred to the Auth (freed by its @drop): no free here.
+    if (r.isErr()) {
+        Memory.free(salted)
+        return Err(r.error())
+    }
+    return Ok(Auth { message = authMessage, len = authLen, salted = salted })
+}
+
+// SCRAM final: the server sends v=signature ('R' frame, code 12). We verify it.
+@unsafe
+fun scramFinal(body: Address, len: Long, auth: Auth): Result<Unit, String> {
+    val lastMsg = socket.textAt(body, len)?
+    val expected = scramField(lastMsg, "v")
+    if (expected == null) {
+        return Err("SCRAM: missing server signature")
+    }
+    // ServerSignature = HMAC(HMAC(salted, "Server Key"), AuthMessage).
+    val serverKey = Memory.alloc(32L)
+    val sk = "Server Key"
+    crypto.hmacSha256Into(auth.salted, 32L, sk.rawData(), sk.size() as Long, serverKey)
+    val sig = Memory.alloc(32L)
+    crypto.hmacSha256Into(serverKey, 32L, auth.message.rawData(), auth.len, sig)
+    val computed = base64.encodeRaw(sig, 32L)
+    Memory.free(sig)
+    Memory.free(serverKey)
+    // Constant-time comparison (std `crypto`): never `!=` on an authentication code.
+    if (!crypto.constantTimeEquals(Bytes.fromText(computed), Bytes.fromText(expected))) {
+        return Err("SCRAM: invalid server signature (impersonated server?)")
+    }
+    return Ok(())
+}
+
+// md5 password: "md5" + md5(md5(password + user) + salt). pub for tests.
+@unsafe
+pub fun md5Password(password: String, user: String, body: Address): String {
+    val inner = md5Hex2(password.rawData(), password.size() as Long, user.rawData(), user.size() as Long)
+    val buffer = Memory.alloc(36L)
+    Memory.move(buffer, inner.rawData(), 32L)
+    var i = 0
+    while (i < 4) {
+        Memory.write<UByte>(buffer, 32L + (i as Long), own Memory.read<UByte>(body, 4L + (i as Long)))
+        i += 1
+    }
+    val outer = md5Hex2(buffer, 36L, Memory.nullAddress(), 0L)
+    Memory.free(buffer)
+    return "md5${outer}"
+}
+
+// Full startup: SSL probe, StartupMessage, then the authentication loop
+// until ReadyForQuery. Returns Ok(()) once the session is ready.
+@unsafe
+pub fun handshake(r: wire.Reader, user: String, password: String?, database: String): Result<Unit, String> {
+    sendStartup(r, user, database)?
+    var state = Scram { nonce = "", bare = "", salt = Memory.nullAddress(), saltLen = 0L, iters = 0 }
+    var auth = Auth { message = "", len = 0L, salted = Memory.alloc(32L) }
+    var done = false
+    while (!done) {
+        val m = wire.readFrame(r)?
+        val tag = m.tag
+        if (tag == 82) {
+            // 'R' Authentication
+            val code = wire.readBE32(m.raw(), 0L) as Int
+            if (code == 0) {
+                // AuthenticationOk: the negotiation continues (ParameterStatus,
+                // BackendKeyData then ReadyForQuery follow) — do not exit here.
+            } else if (code == 3) {
+                // CleartextPassword
+                val pw = password ?: ""
+                sendPassword(r, pw)?
+            } else if (code == 5) {
+                // MD5Password: salt in the 4 bytes following the code
+                val pw = password ?: ""
+                val text = md5Password(pw, user, m.raw())
+                sendPassword(r, text)?
+            } else if (code == 10) {
+                // SASL: proposed mechanisms
+                state = scramStart(r, Memory.offset(m.raw(), 4L), m.len - 4L)?
+            } else if (code == 11) {
+                // SASLContinue: r=, s=, i= (the previous AuthMessage is freed by its @drop)
+                auth = scramContinue(r, password ?: "", Memory.offset(m.raw(), 4L), m.len - 4L, state)?
+            } else if (code == 12) {
+                // SASLFinal: v=signature
+                scramFinal(Memory.offset(m.raw(), 4L), m.len - 4L, auth)?
+            } else {
+                return Err("unsupported authentication method (code ${code}: GSS, SSPI or client certificate)")
+            }
+        } else if (tag == 69) {
+            // 'E' ErrorResponse during the negotiation
+            val msg = wire.parseError(m.raw(), m.len)
+            if (msg.isErr()) {
+                return Err(msg.error())
+            }
+            return Err(msg.unwrap())
+        } else if (tag == 118) {
+            return Err("server requires a protocol newer than 3.0 (unsupported)")
+        } else if (tag == 90) {
+            // 'Z' ReadyForQuery (no query was requested: end of the exchange)
+            done = true
+        } else {
+            // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse: ignored
+        }
+    }
+    return Ok(())
+}
+

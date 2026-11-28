@@ -1,0 +1,81 @@
+// pgnatif.notify: PostgreSQL LISTEN / NOTIFY (NotificationResponse 'A'), on top of
+// pgnatif.wire. See the protocol documentation (chapter 55): the server sends an 'A'
+// frame asynchronously — BE32 pid of the emitting backend, then the channel name and
+// the payload, two zero-terminated strings.
+//
+// - listen(r, channel) / unlisten(r, channel): sends LISTEN / UNLISTEN in the simple
+//   protocol ('Q'); the identifier is placed between double quotes, each internal "
+//   being doubled (""), as the SQL requires for a quoted identifier.
+// - waitNotification(r): blocks until an 'A' is received and returns the Notification.
+//   To be called when no query is in progress: the pgnatif protocol being strictly
+//   request/response, waitNotification must not run while a query is waiting for its
+//   answer (the query's frames would be consumed here). The other asynchronous frames
+//   ('S' ParameterStatus, 'N' NoticeResponse, 'Z' ReadyForQuery...) are ignored. On
+//   'E' ErrorResponse, the protocol is drained until 'Z' then the error is returned:
+//   the connection stays usable.
+//
+// All public functions take the connection's Reader (db.readerOf()) and are only called
+// from @unsafe code.
+
+import pgnatif.wire
+
+// A received notification: channel, payload (empty if the NOTIFY had none) and pid of
+// the emitting PostgreSQL backend.
+pub struct Notification {
+    pub val channel: String
+    pub val payload: String
+    pub val pid: Int
+}
+
+// Reads frames until ReadyForQuery ('Z'): drains the protocol after an error to leave
+// the connection usable.
+@unsafe
+fun drainToReady(r: wire.Reader): Result<Unit, String> {
+    var done = false
+    while (!done) {
+        val f = wire.readFrame(r)?
+        if (f.tag == 90) {   // 'Z'
+            done = true
+        }
+    }
+    return Ok(())
+}
+
+// LISTEN "channel": the channel becomes listened-to on this connection; the NOTIFYs
+// emitted by the other backends will be sent to it.
+@unsafe
+pub fun listen(r: wire.Reader, channel: String): Result<Unit, String> {
+    // Identifier between double quotes, each internal " doubled into ""
+    wire.querySimple(r, "LISTEN \"" + channel.replace("\"", "\"\"") + "\"")?
+    return Ok(())
+}
+
+// UNLISTEN "channel": stops listening to the channel on this connection.
+@unsafe
+pub fun unlisten(r: wire.Reader, channel: String): Result<Unit, String> {
+    wire.querySimple(r, "UNLISTEN \"" + channel.replace("\"", "\"\"") + "\"")?
+    return Ok(())
+}
+
+// Blocks until the next NotificationResponse ('A') and returns it decoded:
+// body = BE32 pid + channel (cstr) + payload (cstr).
+@unsafe
+pub fun waitNotification(r: wire.Reader): Result<Notification, String> {
+    while (true) {
+        val f = wire.readFrame(r)?
+        if (f.tag == 65) {
+            // 'A' NotificationResponse: BE32 pid, then channel and payload (cstr)
+            val pid = wire.readBE32(f.raw(), 0L) as Int
+            val c1 = wire.readCStr(f.raw(), 4L)?
+            val c2 = wire.readCStr(f.raw(), 4L + c1.b)?
+            return Ok(Notification { channel = c1.a, payload = c2.a, pid = pid })
+        } else if (f.tag == 69) {
+            // 'E' ErrorResponse: message read, protocol drained until 'Z', error returned
+            val msg = wire.parseError(f.raw(), f.len)?
+            drainToReady(r)?
+            return Err(msg)
+        }
+        // 'S' ParameterStatus, 'N' NoticeResponse, 'Z' ReadyForQuery...: ignored
+    }
+    return Err("internal: the wait loop never returns")   // never reached
+}

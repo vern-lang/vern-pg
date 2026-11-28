@@ -1,0 +1,217 @@
+// tests.kern: unit tests of the pgnatif driver, method by method (without a
+// PostgreSQL server):
+//
+// - crypto, as used by the driver (std modules `crypto` and `encoding.base64`, plus the
+//   md5 helpers of pgnatif.auth): auth.md5Hex / md5Hex2 (RFC 1321 vectors, including
+//   split concatenation), sha256Into (FIPS 180-4), hmacSha256Into (RFC 4231 no. 1 and 2),
+//   pbkdf2Sha256Into (c = 1, 2, 4096 and longKey key hashed by HMAC),
+//   base64.encodeRaw / auth.base64DecodeInto (RFC 4648, padding, invalid input).
+// - wire: the framing self-tests are in wire.kern (`wire.framingSelfTests`) —
+//   they go through a real loopback socket, they need the module's private fields.
+// - handshake and query (full extended protocol) are covered end to end by
+//   `main.kern` against a real server (run.sh: ephemeral trust instance, then scram).
+//
+// Each test function returns its failure count; exit code 1 if there is any.
+
+import pgnatif
+import crypto
+import encoding.base64
+import pgnatif.auth
+import pgnatif.framing
+import pgnatif.wire
+
+// Checks a property; returns 1 on failure (printed), 0 otherwise.
+fun check(what: String, ok: Bool): Int {
+    if (!ok) {
+        println("FAIL ${what}")
+        return 1
+    }
+    return 0
+}
+
+// Checks equality of two strings (both are printed on failure).
+fun checkEqual(what: String, got: String, expected: String): Int {
+    if (got != expected) {
+        println("FAIL ${what}: got \"${got}\", expected \"${expected}\"")
+        return 1
+    }
+    return 0
+}
+
+// --- MD5 (RFC 1321) ---
+
+@unsafe
+fun testsMd5(): Int {
+    var failures = 0
+    val empty = ""
+    failures += checkEqual("md5Hex(\"\")", auth.md5Hex(empty.rawData(), 0L), "d41d8cd98f00b204e9800998ecf8427e")
+    val a = "a"
+    failures += checkEqual("md5Hex(\"a\")", auth.md5Hex(a.rawData(), 1L), "0cc175b9c0f1b6a831c399e269772661")
+    val abc = "abc"
+    failures += checkEqual("md5Hex(\"abc\")", auth.md5Hex(abc.rawData(), 3L), "900150983cd24fb0d6963f7d28e17f72")
+    // RFC 1321, 56 bytes (two blocks: the padding crosses a boundary)
+    val long = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    failures += checkEqual("md5Hex(rfc1321 56B)", auth.md5Hex(long.rawData(), 56L), "8215ef0796a20bcaaae116d3876c664a")
+    // md5Hex2: the digest must not depend on the split into two runs
+    val def = "def"
+    val x = "abcdef"
+    failures += checkEqual("md5Hex2(abc,def)", auth.md5Hex2(abc.rawData(), 3L, def.rawData(), 3L), auth.md5Hex(x.rawData(), 6L))
+    failures += checkEqual("md5Hex2(\"\",abc)", auth.md5Hex2(empty.rawData(), 0L, abc.rawData(), 3L), auth.md5Hex(abc.rawData(), 3L))
+    failures += checkEqual("md5Hex2(abc,\"\")", auth.md5Hex2(abc.rawData(), 3L, empty.rawData(), 0L), auth.md5Hex(abc.rawData(), 3L))
+    return failures
+}
+
+// --- SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 4231) ---
+
+@unsafe
+fun testsSha(): Int {
+    var failures = 0
+    val abc = "abc"
+    val empty = ""
+    val sha = Memory.alloc(32L)
+    crypto.sha256Into(abc.rawData(), 3L, sha)
+    failures += checkEqual("sha256(\"abc\") (base64)", base64.encodeRaw(sha, 32L), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")
+    crypto.sha256Into(empty.rawData(), 0L, sha)
+    failures += checkEqual("sha256(\"\") (base64)", base64.encodeRaw(sha, 32L), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+    // FIPS 180-4, 56 bytes
+    val long = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    crypto.sha256Into(long.rawData(), 56L, sha)
+    failures += checkEqual("sha256(fips180 56B) (base64)", base64.encodeRaw(sha, 32L), "JI1qYdIGOLjlwCaTDD5gOaM85Flk/yFn9uzt1BnbBsE=")
+    // HMAC-SHA-256: RFC 4231 no. 1 (20-byte key 0x0b, data "Hi There")
+    val key = Memory.alloc(20L)
+    var i = 0
+    while (i < 20) {
+        Memory.write<UByte>(key, i as Long, own 11)
+        i += 1
+    }
+    val greeting = "Hi There"
+    crypto.hmacSha256Into(key, 20L, greeting.rawData(), 8L, sha)
+    failures += checkEqual("hmacSha256 rfc4231 n1", base64.encodeRaw(sha, 32L), "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c=")
+    // RFC 4231 no. 2 (key "Jefe", data "what do ya want for nothing?")
+    val keyTwo = "Jefe"
+    val nothing = "what do ya want for nothing?"
+    crypto.hmacSha256Into(keyTwo.rawData(), 4L, nothing.rawData(), 28L, sha)
+    failures += checkEqual("hmacSha256 rfc4231 n2", base64.encodeRaw(sha, 32L), "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=")
+    Memory.free(key)
+    Memory.free(sha)
+    return failures
+}
+
+// --- PBKDF2-HMAC-SHA-256 (vectors from the RFC 7914 draft, section 11) ---
+
+@unsafe
+fun testsPbkdf2(): Int {
+    var failures = 0
+    val salt = "salt"
+    val dk = Memory.alloc(32L)
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 1, dk, 32L)
+    // c=1: a single round, PBKDF2 = HMAC exactly: consistency between the two primitives
+    val u1 = Memory.alloc(32L)
+    val input = Memory.alloc(8L)
+    var e = 0L
+    e = auth.base64DecodeInto("c2FsdA==", input)
+    // (salt written byte by byte: "salt" then INT_BE(1) = 00 00 00 01)
+    val s0 = "salt"
+    var k = 0L
+    k = wire.writeRaw(input, k, s0.rawData(), 4L)
+    k = wire.writeU8(input, k, 0)
+    k = wire.writeU8(input, k, 0)
+    k = wire.writeU8(input, k, 0)
+    k = wire.writeU8(input, k, 1)
+    crypto.hmacSha256Into("password".rawData(), 8L, input, 8L, u1)
+    failures += checkEqual("pbkdf2 c=1 = HMAC(salt || INT(1))", base64.encodeRaw(dk, 32L), base64.encodeRaw(u1, 32L))
+    Memory.free(input)
+    Memory.free(u1)
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 2, dk, 32L)
+    failures += checkEqual("pbkdf2 c=2", base64.encodeRaw(dk, 32L), "rk0Mla9rRtMtCt/5KPBt0CowP47zwlHf1uLYWpVHTEM=")
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, salt.rawData(), 4L, 4096, dk, 32L)
+    failures += checkEqual("pbkdf2 c=4096", base64.encodeRaw(dk, 32L), "xeR41ZKIyEGqUw22hFxMjZYok6ABzk4RpJY4c6qYE0o=")
+    // key longer than 64 bytes: HMAC hashes it first (the sha256(key,...) branch)
+    val longKey = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    crypto.pbkdf2Sha256Into(longKey.rawData(), longKey.size() as Long, salt.rawData(), 4L, 4096, dk, 32L)
+    failures += checkEqual("pbkdf2 long key", base64.encodeRaw(dk, 32L), "LxDqME40AQxp4rsqfF41EMn63Y5edWlywBcTMcrfS2Q=")
+    // two different salts give two different digests
+    val otherSalt = "pepper"
+    crypto.pbkdf2Sha256Into("password".rawData(), "password".size() as Long, otherSalt.rawData(), 6L, 1, dk, 32L)
+    failures += check("pbkdf2 different salt", base64.encodeRaw(dk, 32L) != "Eg+2z/z4syxD5yJSVsT4N6hlSMmMzDVICAWYfLcL4Xs=")
+    Memory.free(dk)
+    return failures
+}
+
+// --- Base64 (RFC 4648) ---
+
+@unsafe
+fun testsBase64(): Int {
+    var failures = 0
+    val empty = ""
+    failures += checkEqual("base64Encode(\"\")", base64.encodeRaw(empty.rawData(), 0L), "")
+    val foobar = "foobar"
+    failures += checkEqual("base64Encode(\"foobar\")", base64.encodeRaw(foobar.rawData(), 6L), "Zm9vYmFy")
+    val raw = Memory.alloc(9L)
+    var i = 0L
+    while (i < 9L) {
+        Memory.write<UByte>(raw, i, own ((i as Int) as UByte))
+        i += 1L
+    }
+    failures += checkEqual("base64Encode(0..8)", base64.encodeRaw(raw, 9L), "AAECAwQFBgcI")
+    // 1 then 2 leftover bytes: '=' padding
+    val two = Memory.alloc(2L)
+    Memory.write<UByte>(two, 0L, own 1)
+    Memory.write<UByte>(two, 1L, own 2)
+    failures += checkEqual("base64Encode(2 bytes)", base64.encodeRaw(two, 2L), "AQI=")
+    val one = Memory.alloc(1L)
+    Memory.write<UByte>(one, 0L, own 1)
+    failures += checkEqual("base64Encode(1 byte)", base64.encodeRaw(one, 1L), "AQ==")
+    // round trip, padding ignored, invalid input rejected
+    val decoded = Memory.alloc(9L)
+    val n = auth.base64DecodeInto("AAECAwQFBgcI", decoded)
+    failures += check("base64Decode size", n == 9L)
+    var ok = n == 9L
+    var j = 0L
+    while (ok && j < 9L) {
+        ok = Memory.read<UByte>(decoded, j) == (j as Int)
+        j += 1L
+    }
+    failures += check("base64Decode content", ok)
+    failures += check("base64Decode(8 chars)", auth.base64DecodeInto("AAECAwQF", decoded) == 6L)
+    failures += check("base64Decode invalid", auth.base64DecodeInto("AA*CA", decoded) == -1L)
+    failures += check("base64Decode(\"\")", auth.base64DecodeInto("", decoded) == 0L)
+    Memory.free(raw)
+    Memory.free(two)
+    Memory.free(one)
+    Memory.free(decoded)
+    return failures
+}
+
+// stringFrom: builds a String directly from a byte buffer.
+@unsafe
+fun testsStringFrom(): Int {
+    var total = 0
+    val src = "Hello, world ! éàü — 42"
+    val n = src.size() as Long
+    val buf = Memory.alloc(n + 1L)
+    Memory.move(buf, src.rawData(), n)
+    val s = wire.stringFrom(buf, n)
+    total += check("stringFrom text", s == src)
+    total += check("stringFrom size", s.size() as Long == n)
+    val empty = wire.stringFrom(buf, 0L)
+    total += check("stringFrom empty", empty == "" && empty.size() == 0)
+    Memory.free(buf)
+    return total
+}
+
+@unsafe
+fun main(): Result<Unit, String> {
+    var total = testsMd5()
+    total += testsSha()
+    total += testsPbkdf2()
+    total += testsBase64()
+    // Framing (frames, big-endian integers, strings, ErrorResponse, SCRAM): in wire.
+    total += framing.framingSelfTests()
+    total += testsStringFrom()
+    println("crypto+framing : ${total} failure(s)")
+    if (total > 0) {
+        return Err("${total} test(s) failed")
+    }
+    return Ok(())
+}

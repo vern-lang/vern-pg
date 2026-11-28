@@ -1,0 +1,88 @@
+// tests-sqlscan.kern: unit tests of pgnatif.sqlscan (no server, pure):
+// - countParams: $n references outside literals (strings '...', identifiers "...",
+//   comments -- and /* ... */, dollar-quoting $tag$ ... $tag$);
+// - bytesOfHexText: decoding of a bytea cell received as text ("\x" + hex).
+//
+// Each test function returns its failure count via the local `check` helper;
+// main prints "sqlscan : N failure(s)" and returns Err if N > 0.
+
+import pgnatif.sqlscan
+
+// Checks a property; returns 1 on failure (printed), 0 otherwise.
+fun check(what: String, ok: Bool): Int {
+    if (!ok) {
+        println("FAIL ${what}")
+        return 1
+    }
+    return 0
+}
+
+// --- countParams ---
+
+fun testsCountParams(): Int {
+    var failures = 0
+    failures += check("simple param $1", sqlscan.countParams("SELECT $1") == 1)
+    failures += check("repeated references counted one by one", sqlscan.countParams("SELECT $1, $2, $1") == 3)
+    failures += check("empty SQL", sqlscan.countParams("") == 0)
+    failures += check("\$n in a '...' string", sqlscan.countParams("SELECT '$1'") == 0)
+    failures += check("string then parameter", sqlscan.countParams("SELECT '$1', $2") == 1)
+    failures += check("escaped apostrophe '' in the string", sqlscan.countParams("SELECT 'a''b', $1") == 1)
+    failures += check("escaped apostrophe at end of string", sqlscan.countParams("SELECT 'a''', $1") == 1)
+    failures += check("\$n in a \"...\" identifier", sqlscan.countParams("SELECT \"$1\", $2") == 1)
+    failures += check("line comment --", sqlscan.countParams("SELECT $1 -- $2\n, $3") == 2)
+    failures += check("line comment at end of SQL", sqlscan.countParams("SELECT $1 -- $2") == 1)
+    failures += check("block comment /* ... */", sqlscan.countParams("SELECT /* $2 */ $1") == 1)
+    failures += check("non-nested block (like PostgreSQL)", sqlscan.countParams("SELECT /* /* $3 */ $1 */ $2") == 2)
+    failures += check("unterminated block", sqlscan.countParams("SELECT $1 /* $2") == 1)
+    failures += check("dollar-quoted with tag", sqlscan.countParams("SELECT \$tag\$ $1 \$tag\$, $2") == 1)
+    failures += check("dollar-quoted tag with underscore", sqlscan.countParams("SELECT \$a_b\$ $1 \$a_b\$, $2") == 1)
+    failures += check("empty dollar-quoted \$\$", sqlscan.countParams("SELECT \$\$abc\$\$, $1") == 1)
+    failures += check("two indices $1 and $12", sqlscan.countParams("SELECT $1, $12") == 2)
+    failures += check("index $99", sqlscan.countParams("SELECT $99") == 1)
+    failures += check("\$ not followed by a digit (a\$b)", sqlscan.countParams("SELECT a\$b") == 0)
+    return failures
+}
+
+// --- bytesOfHexText (bytea received as text: "\x" + hex) ---
+
+fun testsBytea(): Int {
+    var failures = 0
+    // "\x00ff" -> Ok, 2 bytes: 0x00 then 0xff
+    val r = sqlscan.bytesOfHexText("\\x00ff")
+    if (r.isErr()) {
+        failures += check("bytesOfHexText(\"\\x00ff\") returns Ok", false)
+    } else {
+        val b = r.unwrap()
+        failures += check("bytesOfHexText(\"\\x00ff\") size == 2", b.size() == 2)
+        failures += check("byte 0 == 0", (b.byteAt(0) as Int) == 0)
+        failures += check("byte 1 == 255", (b.byteAt(1) as Int) == 255)
+    }
+    // "\x0": odd-length hex -> Err
+    failures += check("bytesOfHexText(\"\\x0\") returns Err", sqlscan.bytesOfHexText("\\x0").isErr())
+    // without the \x prefix -> Err
+    failures += check("bytesOfHexText(\"abc\") returns Err", sqlscan.bytesOfHexText("abc").isErr())
+    failures += check("bytesOfHexText(\"\") returns Err", sqlscan.bytesOfHexText("").isErr())
+    // non-hex character -> Err
+    failures += check("bytesOfHexText(\"\\xzz\") returns Err", sqlscan.bytesOfHexText("\\xzz").isErr())
+    // uppercase accepted: "\xCAFE" -> 0xCA 0xFE
+    val r2 = sqlscan.bytesOfHexText("\\xCAFE")
+    if (r2.isErr()) {
+        failures += check("bytesOfHexText(\"\\xCAFE\") returns Ok", false)
+    } else {
+        val b = r2.unwrap()
+        failures += check("bytesOfHexText(\"\\xCAFE\") size == 2", b.size() == 2)
+        failures += check("byte 0 == 202 (0xCA)", (b.byteAt(0) as Int) == 202)
+        failures += check("byte 1 == 254 (0xFE)", (b.byteAt(1) as Int) == 254)
+    }
+    return failures
+}
+
+fun main(): Result<Unit, String> {
+    var total = testsCountParams()
+    total += testsBytea()
+    println("sqlscan : ${total} failure(s)")
+    if (total > 0) {
+        return Err("${total} test(s) failed")
+    }
+    return Ok(())
+}

@@ -1,0 +1,196 @@
+// pgnatif.copy: PostgreSQL COPY protocol (CopyOut / CopyIn), on top of pgnatif.wire.
+// See the protocol documentation (chapter 55): 'H' CopyOutResponse, 'G'
+// CopyInResponse, 'd' CopyData, 'c' CopyDone, 'C' CommandComplete, 'E' ErrorResponse,
+// 'Z' ReadyForQuery.
+//
+// - copyTo(r, sql): runs a "COPY ... TO STDOUT" in the simple protocol ('Q'),
+//   accumulates the CopyData frames ('d') until CopyDone ('c'), then reads until 'Z',
+//   and returns the received lines (separated by '\n').
+// - copyFrom(r, sql, data): runs a "COPY ... FROM STDIN", waits for the CopyInResponse
+//   ('G'), sends `data` in 'd' frames (split into 32 KB chunks if needed) then the
+//   CopyDone ('c'), and returns the CommandComplete tag (e.g. "COPY 3").
+//
+// After an error ('E'), frames are read until 'Z': the connection stays usable. All
+// public functions take the connection's Reader and are only called from @unsafe code.
+
+import pgnatif.wire
+
+// Sends a query in the simple protocol ('Q' + length + sql + '\0'), in a single send.
+@unsafe
+fun sendQuery(r: wire.Reader, sql: String): Result<Unit, String> {
+    val n = 5L + (sql.size() as Long) + 1L
+    val buf = Memory.alloc(n)
+    var w = wire.writeU8(buf, 0L, 81)   // 'Q'
+    w = wire.writeBE32(buf, w, n - 1L)
+    w = wire.writeRaw(buf, w, sql.rawData(), sql.size() as Long)
+    w = wire.writeU8(buf, w, 0)
+    val s = wire.sendAll(r, buf, w)
+    Memory.free(buf)
+    if (s.isErr()) {
+        return Err(s.error())
+    }
+    return Ok(())
+}
+
+// Reads frames until ReadyForQuery ('Z'): to be called after an error to drain the
+// protocol and leave the connection usable.
+@unsafe
+fun drainToReady(r: wire.Reader): Result<Unit, String> {
+    var done = false
+    while (!done) {
+        val f = wire.readFrame(r)?
+        if (f.tag == 90) {   // 'Z'
+            done = true
+        }
+    }
+    return Ok(())
+}
+
+// Splits the received text into lines (separator '\n'); a trailing empty line (text
+// ending with '\n') is not returned. An empty text returns an empty list.
+@unsafe
+fun linesOf(text: String): List<String> {
+    val n = text.size()
+    if (n == 0) {
+        return mutableListOf<String>()
+    }
+    var end = n
+    if (text.endsWith("\n")) {
+        end = n - 1
+    }
+    return text.substring(0, end).split("\n")
+}
+
+// COPY ... TO STDOUT: sends `sql` in the simple protocol, reads the CopyData frames
+// ('d') until CopyDone ('c'), then until ReadyForQuery ('Z') while storing the
+// CommandComplete ('C'). Returns the received lines.
+@unsafe
+pub fun copyTo(r: wire.Reader, sql: String): Result<List<String>, String> {
+    sendQuery(r, sql)?
+    var text = ""
+    var status = ""
+    var done = false
+    while (!done) {
+        val f = wire.readFrame(r)?
+        val tag = f.tag
+        if (tag == 72) {
+            // 'H' CopyOutResponse: the CopyData ('d') follow, until CopyDone ('c')
+            var copying = false
+            while (!copying) {
+                val g = wire.readFrame(r)?
+                if (g.tag == 100) {
+                    // 'd' CopyData: accumulate the received text
+                    text = text + wire.stringFrom(g.raw(), g.len)
+                } else if (g.tag == 99) {
+                    // 'c' CopyDone: end of data
+                    copying = true
+                } else if (g.tag == 69) {
+                    // 'E' ErrorResponse in the middle of the COPY stream
+                    val msg = wire.parseError(g.raw(), g.len)?
+                    drainToReady(r)?
+                    return Err(msg)
+                }
+                // 'N' NoticeResponse: ignored
+            }
+        } else if (tag == 71) {
+            // 'G' CopyInResponse: the query is a COPY FROM STDIN, not TO STDOUT.
+            // We send an immediate CopyDone (nothing to transfer) to drain the
+            // protocol cleanly, then read until 'Z'.
+            val buf = Memory.alloc(5L)
+            val s = wire.sendFrame(r, buf, 5L, 99)   // 'c'
+            Memory.free(buf)
+            if (s.isErr()) {
+                return Err(s.error())
+            }
+            drainToReady(r)?
+            return Err("query is a COPY FROM STDIN, not TO STDOUT")
+        } else if (tag == 69) {
+            // 'E' ErrorResponse: read until 'Z' then return the error
+            val msg = wire.parseError(f.raw(), f.len)?
+            drainToReady(r)?
+            return Err(msg)
+        } else if (tag == 67) {
+            // 'C' CommandComplete: stored (e.g. "COPY 3")
+            val pr = wire.readCStr(f.raw(), 0L)?
+            status = pr.a
+        } else if (tag == 90) {
+            // 'Z' ReadyForQuery: end
+            done = true
+        }
+        // 'S' ParameterStatus, 'N' NoticeResponse: ignored
+    }
+    return Ok(linesOf(text))
+}
+
+// Sends the data of a COPY FROM STDIN: one or more CopyData frames ('d') (a single
+// frame if `data` fits in memory, otherwise split into 32 KB chunks), then the
+// CopyDone ('c', empty body, length 4).
+@unsafe
+fun sendCopyData(r: wire.Reader, data: String): Result<Unit, String> {
+    val total = data.size() as Long
+    val block = 32768L   // 32 KB per 'd' frame
+    var pos = 0L
+    while (pos < total) {
+        var n = total - pos
+        if (n > block) {
+            n = block
+        }
+        val buf = Memory.alloc(5L + n)
+        val w = wire.writeRaw(buf, 5L, Memory.offset(data.rawData(), pos), n)
+        val s = wire.sendFrame(r, buf, w, 100)   // 'd'
+        Memory.free(buf)
+        if (s.isErr()) {
+            return Err(s.error())
+        }
+        pos += n
+    }
+    // 'c' CopyDone: empty body, length 4
+    val buf = Memory.alloc(5L)
+    val s = wire.sendFrame(r, buf, 5L, 99)
+    Memory.free(buf)
+    if (s.isErr()) {
+        return Err(s.error())
+    }
+    return Ok(())
+}
+
+// COPY ... FROM STDIN: sends `sql` in the simple protocol, waits for the
+// CopyInResponse ('G'), sends `data` then the CopyDone, reads until ReadyForQuery
+// ('Z') while storing the CommandComplete ('C'). Returns the tag (e.g. "COPY 2").
+@unsafe
+pub fun copyFrom(r: wire.Reader, sql: String, data: String): Result<String, String> {
+    sendQuery(r, sql)?
+    var tag = ""
+    var gotIn = false
+    var done = false
+    while (!done) {
+        val f = wire.readFrame(r)?
+        val t = f.tag
+        if (t == 71) {
+            // 'G' CopyInResponse: the server is waiting for data
+            sendCopyData(r, data)?
+            gotIn = true
+        } else if (t == 72) {
+            // 'H' CopyOutResponse: the query is a COPY TO STDOUT, not FROM STDIN
+            drainToReady(r)?
+            return Err("query is a COPY TO STDOUT, not FROM STDIN")
+        } else if (t == 67) {
+            // 'C' CommandComplete: stored (e.g. "COPY 2")
+            val pr = wire.readCStr(f.raw(), 0L)?
+            tag = pr.a
+        } else if (t == 69) {
+            // 'E' ErrorResponse: read until 'Z' then return the error
+            val msg = wire.parseError(f.raw(), f.len)?
+            drainToReady(r)?
+            return Err(msg)
+        } else if (t == 90) {
+            // 'Z' ReadyForQuery: end
+            done = true
+        }
+        // 'T' RowDescription, 'D' DataRow, 'S' ParameterStatus, 'N' NoticeResponse: ignored
+    }
+    if (!gotIn) {
+        return Err("no CopyInResponse ('G'): query is not a COPY FROM STDIN")
+    }
+    return Ok(tag)
+}

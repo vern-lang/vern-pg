@@ -1,0 +1,394 @@
+// tests-fuzz.kern: robustness tests of the pgnatif driver against a FAKE
+// PostgreSQL server that sends truncated or corrupted frames. No real server
+// is touched (not ports 5441+): everything goes through a local fake server.
+//
+// The fake server runs in a `spawn` thread started by the test itself: a single
+// listener `net.listen("127.0.0.1", 0)` (port 0 = free port chosen by the OS,
+// read via `listener.port()`, i.e. `net.localPort`) accepts 4 connections
+// sequentially, one per scenario. Each connection does the startup:
+// SSLRequest probe (8 bytes) -> 'N', StartupMessage (4 length bytes then
+// len-4 bytes), then 'R' + len 8 + BE32 0 (AuthenticationOk) and 'Z' + len 5 + 'I'
+// (ReadyForQuery idle). On the first query ('Q'):
+//   - scenario A: nothing, the socket is closed (connection cut mid-protocol);
+//   - scenario B: a 'T' frame with an absurd length (0x7FFFFFFF), then close;
+//   - scenario C: a well-formed ErrorResponse 'E' then 'Z' — the connection must
+//     remain usable: a 2nd query is served normally ('T' + 'D' + 'C' + 'Z');
+//   - scenario D: garbage bytes (invalid tag 0x01), then close.
+// Client side: api.connect("127.0.0.1", port, "kern", null, "postgres") then
+// db.query("SELECT 1"); A/B/D must return a clean Err (no SEGV under ASan),
+// C must return the server's Err then an Ok with the right value.
+//
+// Launch from the pgnatif root:
+//   KERN_LIB=$PWD:$HOME/Documents/kern/lib KERN_CACHE_DIR=/tmp/kerncache-<name> \
+//     $HOME/Documents/kern/_build/default/bin/main.exe run --asan tests-fuzz.kern
+
+import net
+import net.socket
+import pgnatif.api
+import pgnatif.wire
+
+// Checks a property; returns 1 on failure (printed), 0 otherwise.
+fun check(what: String, ok: Bool): Int {
+    if (!ok) {
+        println("FAIL ${what}")
+        return 1
+    }
+    return 0
+}
+
+// Checks equality of two strings (both are printed on failure).
+fun checkEqual(what: String, got: String, expected: String): Int {
+    if (got != expected) {
+        println("FAIL ${what}: got \"${got}\", expected \"${expected}\"")
+        return 1
+    }
+    return 0
+}
+
+// --- Fake server (`spawn` thread): raw frames sent via sys.socket ---
+
+// Sends a raw frame: tag [tag], BE32 length (included), then
+// [bodyLen] bytes copied from [body].
+@unsafe
+fun sendFrame(st: Address, tag: Int, body: Address, bodyLen: Long): Unit {
+    val buf = Memory.alloc(5L + bodyLen)
+    var n = wire.writeU8(buf, 0L, tag)
+    n = wire.writeBE32(buf, n, bodyLen + 4L)
+    n = wire.writeRaw(buf, n, body, bodyLen)
+    val r = socket.plainSend(st, buf, n)
+    if (r.isErr()) {
+        val msg = r.error().message
+        println("fake server: send failed: ${msg}")
+    }
+    Memory.free(buf)
+}
+
+// Closes the raw socket of a fake-server connection.
+@unsafe
+fun closeRaw(st: Address): Unit {
+    val r = socket.stateClose(st)
+    if (r.isErr()) {
+        val msg = r.error().message
+        println("fake server: close failed: ${msg}")
+    }
+}
+
+// 'R' AuthenticationOk frame: length 8, BE32 code 0.
+@unsafe
+fun sendAuthOk(st: Address): Unit {
+    val body = Memory.alloc(4L)
+    wire.writeBE32(body, 0L, 0L)
+    sendFrame(st, 82, body, 4L)     // 'R'
+    Memory.free(body)
+}
+
+// 'Z' ReadyForQuery frame: length 5, status 'I' (idle).
+@unsafe
+fun sendReady(st: Address): Unit {
+    val body = Memory.alloc(1L)
+    wire.writeU8(body, 0L, 73)      // 'I'
+    sendFrame(st, 90, body, 1L)     // 'Z'
+    Memory.free(body)
+}
+
+// Well-formed 'E' ErrorResponse frame: severity FATAL, code 57P01, message [msg],
+// then the null byte that ends the field list.
+@unsafe
+fun sendError(st: Address, msg: String): Unit {
+    val bodyLen = 1L + 6L + 1L + 6L + 1L + (msg.size() as Long) + 1L + 1L
+    val body = Memory.alloc(bodyLen)
+    var n = wire.writeU8(body, 0L, 83)                 // 'S' severity
+    n = wire.writeCStr(body, n, "FATAL")
+    n = wire.writeU8(body, n, 67)                      // 'C' code SQLSTATE
+    n = wire.writeCStr(body, n, "57P01")
+    n = wire.writeU8(body, n, 77)                      // 'M' message
+    n = wire.writeCStr(body, n, msg)
+    n = wire.writeU8(body, n, 0)                       // end of fields
+    sendFrame(st, 69, body, n)                         // 'E'
+    Memory.free(body)
+}
+
+// 'T' RowDescription frame: one column "?column?" (int4, text format) —
+// 18 bytes of metadata after each column name.
+@unsafe
+fun sendRowDescription(st: Address): Unit {
+    val name = "?column?"
+    val bodyLen = 2L + (name.size() as Long) + 1L + 18L
+    val body = Memory.alloc(bodyLen)
+    var n = wire.writeBE16(body, 0L, 1)                // 1 column
+    n = wire.writeCStr(body, n, name)
+    n = wire.writeBE32(body, n, 0L)                    // table oid
+    n = wire.writeBE16(body, n, 0)                     // attnum
+    n = wire.writeBE32(body, n, 23L)                   // type oid: int4
+    n = wire.writeBE16(body, n, 4)                     // typlen
+    n = wire.writeBE32(body, n, -1L)                   // typmod
+    n = wire.writeBE16(body, n, 0)                     // text format
+    sendFrame(st, 84, body, n)                         // 'T'
+    Memory.free(body)
+}
+
+// 'D' DataRow frame: one column, text value [value].
+@unsafe
+fun sendDataRow(st: Address, value: String): Unit {
+    val bodyLen = 2L + 4L + (value.size() as Long)
+    val body = Memory.alloc(bodyLen)
+    var n = wire.writeBE16(body, 0L, 1)                // 1 column
+    n = wire.writeBE32(body, n, value.size() as Long)  // value length
+    n = wire.writeRaw(body, n, value.rawData(), value.size() as Long)
+    sendFrame(st, 68, body, n)                         // 'D'
+    Memory.free(body)
+}
+
+// 'C' CommandComplete frame with tag [label].
+@unsafe
+fun sendCommandComplete(st: Address, label: String): Unit {
+    val bodyLen = (label.size() as Long) + 1L
+    val body = Memory.alloc(bodyLen)
+    val n = wire.writeCStr(body, 0L, label)
+    sendFrame(st, 67, body, n)                         // 'C'
+    Memory.free(body)
+}
+
+// Reads a frame sent by the client (5-byte header, then the body consumed and
+// discarded); returns the frame's tag, or -1 if the client closed the connection.
+@unsafe
+fun readClientFrame(st: Address): Int {
+    val hdr = Memory.alloc(5L)
+    val r = wire.readExact(st, hdr, 5L)
+    if (r.isErr()) {
+        Memory.free(hdr)
+        return -1
+    }
+    val tag = Memory.read<UByte>(hdr, 0L) as Int
+    val total = wire.readBE32(hdr, 1L)
+    Memory.free(hdr)
+    if (total >= 4L && total <= 1048576L) {
+        val body = Memory.alloc(total - 4L)
+        val r2 = wire.readExact(st, body, total - 4L)
+        Memory.free(body)
+        if (r2.isErr()) {
+            return -1
+        }
+    }
+    return tag
+}
+
+// Fake-server startup: reads the SSLRequest probe (8 bytes), replies 'N'
+// (no TLS), reads the StartupMessage (4 length bytes then len-4 bytes),
+// then sends AuthenticationOk and ReadyForQuery. Returns false if the client
+// left before the end of the exchange.
+@unsafe
+fun fakeHandshake(st: Address): Bool {
+    val probe = Memory.alloc(8L)
+    val r0 = wire.readExact(st, probe, 8L)
+    Memory.free(probe)
+    if (r0.isErr()) {
+        return false
+    }
+    val reply = Memory.alloc(1L)
+    wire.writeU8(reply, 0L, 78)     // 'N': TLS refused, plaintext connection
+    val r1 = socket.plainSend(st, reply, 1L)
+    Memory.free(reply)
+    if (r1.isErr()) {
+        return false
+    }
+    val lenBuf = Memory.alloc(4L)
+    val r2 = wire.readExact(st, lenBuf, 4L)
+    if (r2.isErr()) {
+        Memory.free(lenBuf)
+        return false
+    }
+    val startupLen = wire.readBE32(lenBuf, 0L)
+    Memory.free(lenBuf)
+    if (startupLen >= 4L && startupLen <= 1048576L) {
+        val body = Memory.alloc(startupLen - 4L)
+        val r3 = wire.readExact(st, body, startupLen - 4L)
+        Memory.free(body)
+        if (r3.isErr()) {
+            return false
+        }
+    }
+    sendAuthOk(st)
+    sendReady(st)
+    return true
+}
+
+// Serves ONE fake-server connection according to [scenario] (0..3), then closes the socket.
+@unsafe
+fun serveConn(st: Address, scenario: Int): Unit {
+    if (!fakeHandshake(st)) {
+        closeRaw(st)
+        return
+    }
+    val tag = readClientFrame(st)          // the client's first query
+    if (tag != 81) {                       // 'Q'
+        closeRaw(st)
+        return
+    }
+    if (scenario == 0) {
+        // A: no reply, the socket is closed mid-exchange
+        closeRaw(st)
+        return
+    }
+    if (scenario == 1) {
+        // B: 'T' frame with an absurd length (0x7FFFFFFF), then close
+        val buf = Memory.alloc(5L)
+        var n = wire.writeU8(buf, 0L, 84)              // 'T'
+        n = wire.writeBE32(buf, n, 2147483647L)         // 0x7FFFFFFF
+        val r = socket.plainSend(st, buf, n)
+        if (r.isErr()) {
+            println("fake server: scenario B frame send failed")
+        }
+        Memory.free(buf)
+        closeRaw(st)
+        return
+    }
+    if (scenario == 2) {
+        // C: well-formed ErrorResponse then 'Z'; the connection stays usable
+        sendError(st, "fake server: query refused")
+        sendReady(st)
+        val tag2 = readClientFrame(st)     // the client's second query
+        if (tag2 != 81) {                  // 'Q'
+            closeRaw(st)
+            return
+        }
+        sendRowDescription(st)
+        sendDataRow(st, "1")
+        sendCommandComplete(st, "SELECT 1")
+        sendReady(st)
+        closeRaw(st)
+        return
+    }
+    // D: garbage bytes (invalid tag 0x01, full frame), then close
+    val buf = Memory.alloc(6L)
+    var n = wire.writeU8(buf, 0L, 1)                   // tag 0x01
+    n = wire.writeBE32(buf, n, 5L)
+    n = wire.writeU8(buf, n, 255)                       // one arbitrary body byte
+    val r = socket.plainSend(st, buf, n)
+    if (r.isErr()) {
+        println("fake server: scenario D bytes send failed")
+    }
+    Memory.free(buf)
+    closeRaw(st)
+}
+
+// The fake server, run in a `spawn`: accepts 4 connections sequentially
+// (one per scenario, in arrival order) then closes the listener. The listener,
+// a `linear` resource, is moved into the task, which closes it.
+@unsafe
+fun fakeServer(own listener: net.TcpListener): Result<Unit, String> {
+    var scenario = 0
+    while (scenario < 4) {
+        val r = listener.accept()
+        if (r.isErr()) {
+            val msg = r.error().message
+            return Err("fake server: accept failed: ${msg}")
+        }
+        val conn = r.unwrap()
+        val st = net.intoRaw(own conn)
+        serveConn(st, scenario)
+        scenario += 1
+    }
+    val f = net.closeListener(own listener)
+    if (f.isErr()) {
+        val msg = f.error().message
+        return Err("fake server: listener close failed: ${msg}")
+    }
+    return Ok(())
+}
+
+// --- Client: one scenario = one connection opened, tested, closed ---
+
+// Checks the driver behavior for a given scenario. `db` is borrowed
+// (linear resource): the caller closes the connection afterwards.
+@unsafe
+fun checkScenario(db: api.Connection, scenario: Int): Int {
+    var failures = 0
+    val r = db.query("SELECT 1")
+    if (scenario == 2) {
+        // C: the 1st query returns the server's Err, with its message
+        if (r.isErr()) {
+            val msg = r.error()
+            failures += check("C: Err with the server's message", msg.contains("fake server: query refused"))
+            failures += check("C: SQLSTATE code 57P01", msg.contains("57P01"))
+            println("scenario 2: 1st query Err = \"${msg}\"")
+        } else {
+            failures += check("C: Err expected for the 1st query", false)
+        }
+        // The connection remains usable: the 2nd query is served normally
+        val r2 = db.query("SELECT 1")
+        if (r2.isOk()) {
+            val rows = r2.unwrap()
+            failures += check("C: a single row", rows.size() == 1)
+            if (rows.size() == 1) {
+                failures += checkEqual("C: cell value", rows.get(0).get(0), "1")
+                failures += checkEqual("C: column name", rows.get(0).name(0), "?column?")
+                println("scenario 2: 2nd query Ok (connection reusable), cell = \"${rows.get(0).get(0)}\", column = \"${rows.get(0).name(0)}\"")
+            }
+        } else {
+            val msg2 = r2.error()
+            println("FAIL C: 2nd query in Err: \"${msg2}\"")
+            failures += check("C: 2nd query Ok (connection reusable)", false)
+        }
+        return failures
+    }
+    // A, B, D: the query must return a clean Err (no panic, no SEGV)
+    if (r.isErr()) {
+        val msg = r.error()
+        println("scenario ${scenario}: clean Err = \"${msg}\"")
+        if (scenario == 0) {
+            failures += check("A: connection closed reported cleanly", msg.contains("connection closed"))
+        } else if (scenario == 1) {
+            failures += check("B: invalid length or connection closed", msg.contains("length") || msg.contains("connection closed"))
+        } else {
+            failures += check("D: clean Err (no crash)", msg != "")
+        }
+    } else {
+        failures += check("scenario ${scenario}: Err expected (the fake server corrupted the frame)", false)
+    }
+    return failures
+}
+
+// One client-side scenario: opens a connection to the fake server, checks the
+// query result, closes the connection. Returns the failure count.
+@unsafe
+fun runScenario(port: Int, scenario: Int): Int {
+    val rc = api.connect("127.0.0.1", port, "kern", null, "postgres")
+    if (rc.isErr()) {
+        val msg = rc.error()
+        println("FAIL scenario ${scenario}: connection refused: ${msg}")
+        return 1
+    }
+    val db = rc.unwrap()
+    var failures = checkScenario(db, scenario)
+    val cf = api.close(own db)
+    if (cf.isErr()) {
+        failures += check("scenario ${scenario}: clean connection close", false)
+    }
+    return failures
+}
+
+@unsafe
+fun main(): Result<Unit, String> {
+    var failures = 0
+    val listener = net.listen("127.0.0.1", 0)?   // port 0 = free port chosen by the OS
+    val port = listener.port()                  // effective port (net.localPort)
+    println("fake PostgreSQL server on 127.0.0.1:${port}: 4 scenarios (A, B, C, D)")
+    val task = spawn { fakeServer(own listener) }
+    var scenario = 0
+    while (scenario < 4) {
+        failures += runScenario(port, scenario)
+        scenario += 1
+    }
+    val rs = task.join()
+    if (rs.isErr()) {
+        val msg = rs.error()
+        println("FAIL fake server: ${msg}")
+        failures += 1
+    }
+    println("fuzz : ${failures} failure(s)")
+    if (failures > 0) {
+        return Err("${failures} failure(s) in the robustness tests")
+    }
+    return Ok(())
+}
