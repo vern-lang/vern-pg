@@ -94,6 +94,14 @@ fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
         net.connect(p.host, p.port)
     }
     val tcp = opened.mapErr({ e -> e.message })?
+    // TCP_NODELAY, comme libpq : sans lui, Nagle retient un petit envoi qui suit un autre
+    // non encore acquitté (fin de la poignée de main TLS puis StartupMessage, requêtes
+    // en plusieurs trames) jusqu'à l'ACK retardé du serveur, ≈ 40 ms.
+    val nd = tcp.setNoDelay(true)
+    if (nd.isErr()) {
+        val closed = net.close(own tcp)
+        return Err(nd.error().message)
+    }
     val st = net.intoRaw(own tcp)
     if (!policy.probe) {
         return Ok(wire.newConn(st, false))
