@@ -5,8 +5,10 @@
 //   transaction (octet du dernier ReadyForQuery), file des notifications reçues pendant
 //   une requête. Toutes les fonctions prennent son adresse ; pgnatif le possède
 //   (`Connection`, libéré par `@drop`) et le prête (`Transaction`).
-// - Écriture des trames : fonctions pures à décalage (`write*` écrit à l'octet [n] et
-//   rend le décalage suivant) ; `sendFrame` remplit l'en-tête de 5 octets.
+// - Écriture des trames : dans un `bytes.ByteBuilder` (tampon qui grandit, libéré par
+//   son `@drop` : aucune taille à calculer ni `free` à écrire) ; `beginFrame` écrit le
+//   type et une longueur provisoire, `endFrame` la remplit, `send` envoie le tout en un
+//   seul appel (plusieurs trames à la suite possibles).
 // - Lecture : le tampon de 64 Ko se remplit par gros blocs (un seul `recv` pour beaucoup
 //   de petites trames) ; le corps rendu par `readFrame` pointe DANS le tampon et reste
 //   valide jusqu'au `readFrame` suivant. Toute lecture dans un corps est bornée par sa
@@ -17,6 +19,7 @@
 import sys.libc
 import net.socket
 import net.tls
+import bytes
 
 // --- Bloc de connexion ---
 //
@@ -58,10 +61,10 @@ pub fun txStatus(c: Address): Int = Memory.read<Int>(c, 44L)
 // le serveur a pu fermer la connexion avant nous.
 @unsafe
 pub fun close(c: Address): Unit {
-    val buf = Memory.alloc(5L)
-    writeBE32(buf, writeU8(buf, 0L, 88), 4L)
-    val sent = sendAll(c, buf, 5L)
-    Memory.free(buf)
+    var b = bytes.builder(5)
+    val at = beginFrame(b, 88)
+    endFrame(b, at)
+    val sent = send(c, b)
     val st = socketOf(c)
     if (isTls(c)) {
         val closed = tls.closeRaw(st)
@@ -125,66 +128,58 @@ pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
 
 // --- Écriture des trames ---
 
-@unsafe
-pub fun writeU8(buf: Address, n: Long, v: Int): Long {
-    Memory.write<UByte>(buf, n, own (v as UByte))
-    return n + 1L
+// Commence une trame de type [tag] (octet ASCII du protocole) : type, puis longueur
+// provisoire ; rend la position du champ longueur, à passer à `endFrame`.
+pub fun beginFrame(mut b: bytes.ByteBuilder, tag: Int): Int {
+    b.append(tag as UByte)
+    val at = b.size()
+    b.appendBE32(0)
+    return at
 }
 
-// Entier 16 bits gros-boutiste.
-@unsafe
-pub fun writeBE16(buf: Address, n: Long, v: Int): Long {
-    val m = writeU8(buf, n, (v shr 8) and 255)
-    return writeU8(buf, m, v and 255)
-}
-
-// Entier 32 bits gros-boutiste ([v] peut être négatif : complément à deux).
-@unsafe
-pub fun writeBE32(buf: Address, n: Long, v: Long): Long {
-    var i = 3
-    var m = n
-    while (i >= 0) {
-        m = writeU8(buf, m, ((v shr (i * 8)) and 255L) as Int)
-        i -= 1
-    }
-    return m
+// Termine la trame dont le champ longueur est en [at] : la longueur se compte elle-même
+// mais pas l'octet de type.
+pub fun endFrame(mut b: bytes.ByteBuilder, at: Int): Unit {
+    b.setBE32(at, b.size() - at)
 }
 
 // Texte terminé par zéro (une `String` Kern n'a jamais d'octet nul).
-@unsafe
-pub fun writeCStr(buf: Address, n: Long, s: String): Long {
-    val size = s.size() as Long
-    Memory.move(Memory.offset(buf, n), s.rawData(), size)
-    return writeU8(buf, n + size, 0)
+pub fun appendCStr(mut b: bytes.ByteBuilder, s: String): Unit {
+    b.appendText(s)
+    b.append(0u8)
 }
 
-// Suite d'octets de longueur connue (sans zéro final).
+// Envoie tout le contenu de [b], en un seul appel.
 @unsafe
-pub fun writeRaw(buf: Address, n: Long, src: Address, m: Long): Long {
+pub fun send(c: Address, b: bytes.ByteBuilder): Result<Unit, String> = sendAll(c, b.rawData(), b.size() as Long)
+
+// Écriture brute dans la file des notifications (bloc géré par `enqueue`, capacité déjà
+// vérifiée) : entier 32 bits gros-boutiste à l'octet [n], puis [m] octets de [src].
+@unsafe
+fun putBE32(buf: Address, n: Long, v: Long): Long {
+    var i = 0
+    while (i < 4) {
+        Memory.write<UByte>(buf, n + (i as Long), own ((v shr (8 * (3 - i))) and 255L) as UByte)
+        i += 1
+    }
+    return n + 4L
+}
+
+@unsafe
+fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
     if (m > 0L) {
         Memory.move(Memory.offset(buf, n), src, m)
     }
-    return n + m
-}
-
-// Envoie la trame de type [tag] écrite dans [buf] à partir de l'octet 5 (longueur
-// totale [n]) : l'en-tête (type + longueur gros-boutiste, qui se compte elle-même mais
-// pas le type) est rempli ici ; la trame part en un seul envoi.
-@unsafe
-pub fun sendFrame(c: Address, buf: Address, n: Long, tag: Int): Result<Unit, String> {
-    writeBE32(buf, writeU8(buf, 0L, tag), n - 1L)
-    return sendAll(c, buf, n)
 }
 
 // Requête du protocole simple ('Q' + texte + zéro), en un seul envoi.
 @unsafe
 pub fun sendSimple(c: Address, sql: String): Result<Unit, String> {
-    val n = 6L + (sql.size() as Long)
-    val buf = Memory.alloc(n)
-    writeCStr(buf, 5L, sql)
-    val s = sendFrame(c, buf, n, 81)
-    Memory.free(buf)
-    return s
+    var b = bytes.builder(sql.size() + 6)
+    val at = beginFrame(b, 81)
+    appendCStr(b, sql)
+    endFrame(b, at)
+    return send(c, b)
 }
 
 // --- Lecture des trames ---
@@ -304,26 +299,24 @@ fun enqueue(c: Address, body: Address, n: Long): Unit {
         Memory.write<Address>(c, 48L, own q)
         Memory.write<Long>(c, 64L, own capa)
     }
-    writeRaw(q, writeBE32(q, len, n), body, n)
+    putRaw(q, putBE32(q, len, n), body, n)
     Memory.write<Long>(c, 56L, own (len + 4L + n))
 }
 
-// Première notification en file (corps copié dans un bloc à libérer par l'appelant,
-// longueur en [lenOut]), ou l'adresse nulle si la file est vide.
+// Première notification en file (corps copié), ou null si la file est vide.
 @unsafe
-pub fun dequeue(c: Address, lenOut: Address): Address {
+pub fun dequeue(c: Address): Bytes? {
     val len = Memory.read<Long>(c, 56L)
     if (len == 0L) {
-        return Memory.nullAddress()
+        return null
     }
     val q = Memory.read<Address>(c, 48L)
     val n = readBE32(q, 0L)
-    val out = Memory.alloc(if (n > 0L) { n } else { 1L })
-    writeRaw(out, 0L, Memory.offset(q, 4L), n)
+    var out = bytes.builder(n as Int)
+    out.appendRaw(Memory.offset(q, 4L), n)
     Memory.move(q, Memory.offset(q, 4L + n), len - 4L - n)
     Memory.write<Long>(c, 56L, own (len - 4L - n))
-    Memory.write<Long>(lenOut, 0L, own n)
-    return out
+    return out.take()
 }
 
 // --- Lecture dans un corps de trame (bornée par sa longueur) ---

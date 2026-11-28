@@ -59,14 +59,9 @@ pub fun decode(body: Address, len: Long): Result<Notification, String> {
 // Rend la prochaine notification (file d'abord), en bloquant si besoin.
 @unsafe
 pub fun waitNotification(c: Address): Result<Notification, String> {
-    val cell = Memory.alloc(8L)
-    val queued = wire.dequeue(c, cell)
-    val n = Memory.read<Long>(cell, 0L)
-    Memory.free(cell)
-    if (!queued.isNull()) {
-        val r = decode(queued, n)
-        Memory.free(queued)
-        return r
+    val queued = wire.dequeue(c)
+    if (queued != null) {
+        return decode(queued.rawData(), queued.size() as Long)
     }
     while (true) {
         val f = wire.readAny(c)?

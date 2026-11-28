@@ -10,6 +10,7 @@
 // Après une erreur, les trames sont lues jusqu'au 'Z' : la connexion reste utilisable.
 // Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
 
+import bytes
 import pgnatif.wire
 import pgnatif.query
 
@@ -68,24 +69,24 @@ pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
 fun sendCopyData(c: Address, data: String): Result<Unit, String> {
     val total = data.size() as Long
     val block = 32768L
-    val buf = Memory.alloc(5L + block)
+    var b = bytes.builder(5 + (block as Int))   // un seul tampon, réutilisé par `clear`
     var pos = 0L
     while (pos < total) {
         var n = total - pos
         if (n > block) {
             n = block
         }
-        val w = wire.writeRaw(buf, 5L, Memory.offset(data.rawData(), pos), n)
-        val s = wire.sendFrame(c, buf, w, 100)
-        if (s.isErr()) {
-            Memory.free(buf)
-            return s
-        }
+        b.clear()
+        val at = wire.beginFrame(b, 100)   // 'd'
+        b.appendRaw(Memory.offset(data.rawData(), pos), n)
+        wire.endFrame(b, at)
+        wire.send(c, b)?
         pos += n
     }
-    val s = wire.sendFrame(c, buf, 5L, 99)
-    Memory.free(buf)
-    return s
+    b.clear()
+    val at = wire.beginFrame(b, 99)        // 'c'
+    wire.endFrame(b, at)
+    return wire.send(c, b)
 }
 
 // COPY ... FROM STDIN : rend l'étiquette CommandComplete (ex. "COPY 2").

@@ -6,6 +6,7 @@
 import testing
 import net
 import net.socket
+import bytes
 import pgnatif.api
 import pgnatif.wire
 import pgnatif.session
@@ -36,14 +37,18 @@ import pgnatif.session
 }
 
 // --- Faux serveur ---
+//
+// Trames écrites dans des `bytes.ByteBuilder` (libérés en fin de portée), lectures du
+// socket dans un constructeur agrandi par `resize`.
 
 @unsafe
 fun readExact(st: Address, n: Long): Bool {
-    val buf = Memory.alloc(if (n > 0L) { n } else { 1L })
+    var b = bytes.builder()
+    b.resize(n as Int)
     var got = 0L
     var ok = true
     while (ok && got < n) {
-        val r = socket.plainRecv(st, Memory.offset(buf, got), n - got)
+        val r = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got)
         val k = r.unwrapOr(0L)
         if (k <= 0L) {
             ok = false
@@ -51,18 +56,18 @@ fun readExact(st: Address, n: Long): Bool {
             got += k
         }
     }
-    Memory.free(buf)
     return ok
 }
 
 // Lit une trame du client (en-tête de 5 octets, corps ignoré) ; -1 si le client est parti.
 @unsafe
 fun clientTag(st: Address): Int {
-    val hdr = Memory.alloc(5L)
+    var hdr = bytes.builder()
+    hdr.resize(5)
     var ok = true
     var got = 0L
     while (ok && got < 5L) {
-        val r = socket.plainRecv(st, Memory.offset(hdr, got), 5L - got)
+        val r = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got)
         val k = r.unwrapOr(0L)
         if (k <= 0L) {
             ok = false
@@ -70,39 +75,35 @@ fun clientTag(st: Address): Int {
             got += k
         }
     }
-    val tag = Memory.read<UByte>(hdr, 0L) as Int
-    val total = wire.readBE32(hdr, 1L)
-    Memory.free(hdr)
+    val tag = hdr.byteAt(0) as Int
+    val total = wire.readBE32(hdr.rawData(), 1L)
     if (!ok || total < 4L || !readExact(st, total - 4L)) {
         return -1
     }
     return tag
 }
 
-// Envoie [n] octets bruts de [buf].
+// Envoie tels quels les octets de [b].
 @unsafe
-fun raw(st: Address, buf: Address, n: Long): Unit {
-    val r = socket.plainSend(st, buf, n)
+fun raw(st: Address, b: bytes.ByteBuilder): Unit {
+    val r = socket.plainSend(st, b.rawData(), b.size() as Long)
 }
 
-// Trame [tag] dont le corps est écrit par l'appelant dans [body] ([n] octets) ;
-// [claimed] : longueur annoncée (-1 = la vraie).
+// Trame [tag] de corps [body] ; [claimed] : longueur annoncée (-1 = la vraie).
 @unsafe
-fun frame(st: Address, tag: Int, body: Address, n: Long, claimed: Long): Unit {
-    val buf = Memory.alloc(5L + n)
-    var w = wire.writeU8(buf, 0L, tag)
-    w = wire.writeBE32(buf, w, if (claimed < 0L) { n + 4L } else { claimed })
-    w = wire.writeRaw(buf, w, body, n)
-    raw(st, buf, w)
-    Memory.free(buf)
+fun frame(st: Address, tag: Int, body: bytes.ByteBuilder, claimed: Int): Unit {
+    var f = bytes.builder(body.size() + 5)
+    f.append(tag as UByte)
+    f.appendBE32(if (claimed < 0) { body.size() + 4 } else { claimed })
+    f.appendRaw(body.rawData(), body.size() as Long)
+    raw(st, f)
 }
 
 @unsafe
 fun ready(st: Address): Unit {
-    val b = Memory.alloc(1L)
-    wire.writeU8(b, 0L, 73)
-    frame(st, 90, b, 1L, -1L)
-    Memory.free(b)
+    var b = bytes.builder()
+    b.append(73u8)
+    frame(st, 90, b, -1)
 }
 
 // Sondage SSL -> 'N', StartupMessage lu, AuthenticationOk, ReadyForQuery.
@@ -111,18 +112,18 @@ fun fakeStartup(st: Address): Bool {
     if (!readExact(st, 8L)) {
         return false
     }
-    val b = Memory.alloc(8L)
-    wire.writeU8(b, 0L, 78)
-    raw(st, b, 1L)
-    val lenOk = socket.plainRecv(st, b, 4L)
-    val len = wire.readBE32(b, 0L)
+    var b = bytes.builder()
+    b.append(78u8)
+    raw(st, b)
+    b.resize(4)
+    val lenOk = socket.plainRecv(st, b.rawDataMut(), 4L)
+    val len = wire.readBE32(b.rawData(), 0L)
     if (lenOk.isErr() || len < 8L || !readExact(st, len - 4L)) {
-        Memory.free(b)
         return false
     }
-    wire.writeBE32(b, 0L, 0L)
-    frame(st, 82, b, 4L, -1L)
-    Memory.free(b)
+    b.clear()
+    b.appendBE32(0)
+    frame(st, 82, b, -1)
     ready(st)
     return true
 }
@@ -130,68 +131,64 @@ fun fakeStartup(st: Address): Bool {
 // Une colonne "n" puis une ligne "1", CommandComplete, ReadyForQuery.
 @unsafe
 fun goodAnswer(st: Address): Unit {
-    val b = Memory.alloc(64L)
-    var k = wire.writeBE16(b, 0L, 1)
-    k = wire.writeCStr(b, k, "n")
-    var i = 0
-    while (i < 18) {
-        k = wire.writeU8(b, k, 0)
-        i += 1
-    }
-    frame(st, 84, b, k, -1L)
-    k = wire.writeBE16(b, 0L, 1)
-    k = wire.writeBE32(b, k, 1L)
-    k = wire.writeU8(b, k, 49)
-    frame(st, 68, b, k, -1L)
-    k = wire.writeCStr(b, 0L, "SELECT 1")
-    frame(st, 67, b, k, -1L)
-    Memory.free(b)
+    var b = bytes.builder()
+    b.appendBE16(1)
+    wire.appendCStr(b, "n")
+    b.resize(b.size() + 18)
+    frame(st, 84, b, -1)
+    b.clear()
+    b.appendBE16(1)
+    b.appendBE32(1)
+    b.append(49u8)
+    frame(st, 68, b, -1)
+    b.clear()
+    wire.appendCStr(b, "SELECT 1")
+    frame(st, 67, b, -1)
     ready(st)
 }
 
 // Réponse du scénario [s] à la première requête.
 @unsafe
 fun misbehave(st: Address, s: Int): Unit {
-    val b = Memory.alloc(64L)
+    var b = bytes.builder()
     if (s == 1) {
         // longueur absurde
-        frame(st, 84, b, 0L, 2147483647L)
+        frame(st, 84, b, 2147483647)
     } else if (s == 2) {
         // ErrorResponse bien formée puis 'Z' ; la 2e requête est servie normalement
-        var k = wire.writeU8(b, 0L, 67)
-        k = wire.writeCStr(b, k, "57P01")
-        k = wire.writeU8(b, k, 77)
-        k = wire.writeCStr(b, k, "faux serveur : requête refusée")
-        k = wire.writeU8(b, k, 0)
-        frame(st, 69, b, k, -1L)
+        b.append(67u8)
+        wire.appendCStr(b, "57P01")
+        b.append(77u8)
+        wire.appendCStr(b, "faux serveur : requête refusée")
+        b.append(0u8)
+        frame(st, 69, b, -1)
         ready(st)
         if (clientTag(st) == 81) {
             goodAnswer(st)
         }
     } else if (s == 3) {
         // type inconnu, puis fermeture
-        wire.writeU8(b, 0L, 255)
-        frame(st, 1, b, 1L, -1L)
+        b.append(255u8)
+        frame(st, 1, b, -1)
     } else if (s == 4) {
         // DataRow : cellule annoncée de 100 octets dans un corps de 10
-        var k = wire.writeBE16(b, 0L, 1)
-        k = wire.writeBE32(b, k, 100L)
-        k = wire.writeBE32(b, k, 0L)
-        frame(st, 68, b, k, -1L)
+        b.appendBE16(1)
+        b.appendBE32(100)
+        b.appendBE32(0)
+        frame(st, 68, b, -1)
         ready(st)
     } else if (s == 5) {
         // RowDescription : nom de colonne sans zéro final
-        var k = wire.writeBE16(b, 0L, 1)
-        k = wire.writeU8(b, k, 120)
-        k = wire.writeU8(b, k, 121)
-        frame(st, 84, b, k, -1L)
+        b.appendBE16(1)
+        b.append(120u8)
+        b.append(121u8)
+        frame(st, 84, b, -1)
         ready(st)
     } else if (s == 6) {
         // longueur négative
-        frame(st, 90, b, 0L, 2L)
+        frame(st, 90, b, 2)
     }
     // s == 0 : rien, fermeture en plein échange
-    Memory.free(b)
 }
 
 @unsafe

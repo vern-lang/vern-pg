@@ -1,19 +1,15 @@
 // Tests de pgnatif.auth sans serveur : mot de passe md5 (référence calculée par
 // Python hashlib), champs et nonce SCRAM.
 import testing
+import bytes
 import pgnatif.auth
-import pgnatif.wire
 
 @test @unsafe fun md5Password() {
     // md5(md5("pass" + "kern") + sel 01 02 03 04), le sel suivant le code 5 de la trame 'R'
-    val body = Memory.alloc(8L)
-    var k = wire.writeBE32(body, 0L, 5L)
-    k = wire.writeU8(body, k, 1)
-    k = wire.writeU8(body, k, 2)
-    k = wire.writeU8(body, k, 3)
-    k = wire.writeU8(body, k, 4)
-    testing.assertEquals(auth.md5Password("pass", "kern", body), "md5a13d3cb898dc3c939f1f00c4fd36b321")
-    Memory.free(body)
+    var body = bytes.builder()
+    body.appendBE32(5)
+    body.appendBytes(Bytes.fromHex("01020304").unwrap())
+    testing.assertEquals(auth.md5Password("pass", "kern", body.rawData()), "md5a13d3cb898dc3c939f1f00c4fd36b321")
 }
 
 @test @unsafe fun md5Vectors() {

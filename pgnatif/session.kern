@@ -13,6 +13,7 @@
 import net
 import net.socket
 import net.tls
+import bytes
 import pgnatif.wire
 import pgnatif.auth
 import pgnatif.conninfo
@@ -127,16 +128,16 @@ fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
 // SSLRequest (80877103 = 0x04D2162F) : rend 'S' (83) ou 'N' (78).
 @unsafe
 fun sslProbe(st: Address): Result<Int, String> {
-    val buf = Memory.alloc(8L)
-    wire.writeBE32(buf, wire.writeBE32(buf, 0L, 8L), 80877103L)
-    val s = socket.plainSend(st, buf, 8L)
+    var b = bytes.builder(8)
+    b.appendBE32(8)
+    b.appendBE32(80877103)
+    val s = socket.plainSend(st, b.rawData(), 8L)
     if (s.isErr()) {
-        Memory.free(buf)
         return Err(s.error().message)
     }
-    val r = socket.plainRecv(st, buf, 1L)
-    val c = Memory.read<UByte>(buf, 0L) as Int
-    Memory.free(buf)
+    b.resize(1)                     // réponse : un seul octet, lu à la place du premier
+    val r = socket.plainRecv(st, b.rawDataMut(), 1L)
+    val c = b.byteAt(0) as Int
     if (r.isErr()) {
         return Err(r.error().message)
     }

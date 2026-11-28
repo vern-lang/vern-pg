@@ -1,71 +1,79 @@
-// Tests de pgnatif.wire sans serveur : écriture et relecture des entiers gros-boutistes
-// et des textes, lectures bornées par la longueur du corps, ErrorResponse.
+// Tests de pgnatif.wire sans serveur : écriture (`bytes.ByteBuilder`, aides de trame) et
+// relecture des entiers gros-boutistes et des textes, lectures bornées par la longueur
+// du corps, ErrorResponse.
 import testing
+import bytes
 import pgnatif.wire
 
 @test @unsafe fun roundTrip(): Result<Unit, String> {
-    val t = Memory.alloc(64L)
-    var n = 5L
-    n = wire.writeBE16(t, n, 2)
-    n = wire.writeBE32(t, n, 16909060L)
-    n = wire.writeBE16(t, n, 258)
-    n = wire.writeCStr(t, n, "select")
-    n = wire.writeU8(t, n, 7)
-    testing.assertEquals(n, 21L, "longueur écrite")
+    var b = bytes.builder()
+    b.resize(5)
+    b.appendBE16(2)
+    b.appendBE32(16909060)
+    b.appendBE16(258)
+    wire.appendCStr(b, "select")
+    b.append(7u8)
+    testing.assertEquals(b.size(), 21, "longueur écrite")
+    val t = b.rawData()
     testing.assertEquals(wire.readBE16(t, 5L), 2)
     testing.assertEquals(wire.readBE32(t, 7L), 16909060L)
     testing.assertEquals(wire.readBE16(t, 11L), 258)
     val pr = wire.readCStr(t, 13L, 21L)?
     testing.assertEquals(pr.a, "select")
     testing.assertEquals(pr.b, 7L)
-    testing.assertEquals(Memory.read<UByte>(t, 20L) as Int, 7)
-    Memory.free(t)
+    testing.assertEquals(b.byteAt(20) as Int, 7)
     return Ok(())
 }
 
+@test fun frames() {
+    // deux trames à la suite : 'Q' "SELECT 1", puis Sync ('S', corps vide)
+    var b = bytes.builder()
+    val q = wire.beginFrame(b, 81)
+    wire.appendCStr(b, "SELECT 1")
+    wire.endFrame(b, q)
+    val s = wire.beginFrame(b, 83)
+    wire.endFrame(b, s)
+    testing.assertEquals(b.take().hex(), "51" + "0000000d" + "53454c4543542031" + "00" + "53" + "00000004")
+}
+
 @test @unsafe fun negativeLengths() {
-    val r = Memory.alloc(16L)
-    var m = wire.writeBE32(r, 0L, -1L)
-    m = wire.writeBE32(r, m, 3L)
-    testing.assertEquals(wire.readBE32(r, 0L), -1L, "NULL de DataRow")
-    testing.assertEquals(wire.readBE32(r, 4L), 3L)
-    Memory.free(r)
+    var b = bytes.builder()
+    b.appendBE32(-1)
+    b.appendBE32(3)
+    testing.assertEquals(wire.readBE32(b.rawData(), 0L), -1L, "NULL de DataRow")
+    testing.assertEquals(wire.readBE32(b.rawData(), 4L), 3L)
 }
 
 @test @unsafe fun boundedText() {
     // "abc" sans zéro final dans un corps de 3 octets : Err, pas de lecture au-delà
-    val p = Memory.alloc(8L)
-    var k = wire.writeU8(p, 0L, 97)
-    k = wire.writeU8(p, k, 98)
-    k = wire.writeU8(p, k, 99)
-    k = wire.writeU8(p, k, 0)
+    var b = bytes.builder()
+    wire.appendCStr(b, "abc")
+    val p = b.rawData()
     testing.assertErr(wire.readCStr(p, 0L, 3L), "zéro hors du corps")
     testing.assertOk(wire.readCStr(p, 0L, 4L))
     testing.assertErr(wire.readCStr(p, 4L, 4L), "corps épuisé")
-    Memory.free(p)
 }
 
-@unsafe
-fun errorBody(e: Address, withCode: Bool): Long {
-    var k = wire.writeU8(e, 0L, 83)
-    k = wire.writeCStr(e, k, "ERROR")
-    k = wire.writeU8(e, k, 77)
-    k = wire.writeCStr(e, k, "colonne inconnue")
+fun errorBody(withCode: Bool): bytes.ByteBuilder {
+    var b = bytes.builder()
+    b.append(83u8)
+    wire.appendCStr(b, "ERROR")
+    b.append(77u8)
+    wire.appendCStr(b, "colonne inconnue")
     if (withCode) {
-        k = wire.writeU8(e, k, 67)
-        k = wire.writeCStr(e, k, "42703")
+        b.append(67u8)
+        wire.appendCStr(b, "42703")
     }
-    return wire.writeU8(e, k, 0)
+    b.append(0u8)
+    return b
 }
 
 @test @unsafe fun errorResponse(): Result<Unit, String> {
-    val e = Memory.alloc(64L)
-    val k = errorBody(e, true)
-    testing.assertEquals(wire.parseError(e, k)?, "colonne inconnue (code 42703)")
-    val k2 = errorBody(e, false)
-    testing.assertEquals(wire.parseError(e, k2)?, "colonne inconnue")
+    val e = errorBody(true)
+    testing.assertEquals(wire.parseError(e.rawData(), e.size() as Long)?, "colonne inconnue (code 42703)")
+    val e2 = errorBody(false)
+    testing.assertEquals(wire.parseError(e2.rawData(), e2.size() as Long)?, "colonne inconnue")
     // Corps tronqué au milieu du message : Err
-    testing.assertErr(wire.parseError(e, 12L))
-    Memory.free(e)
+    testing.assertErr(wire.parseError(e.rawData(), 12L))
     return Ok(())
 }

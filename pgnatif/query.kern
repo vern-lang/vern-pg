@@ -11,6 +11,7 @@
 //
 // Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
 
+import bytes
 import pgnatif.wire
 import pgnatif.sqlscan
 
@@ -43,43 +44,40 @@ fun valuesSize(params: List<String?>): Long {
     return t
 }
 
-// Écrit un Bind (portail anonyme, instruction [stmt], tout en texte) à l'octet [n].
-@unsafe
-fun writeBind(buf: Address, n: Long, stmt: String, params: List<String?>): Long {
-    var w = wire.writeU8(buf, n, 66)   // 'B'
+// Ajoute un Bind (portail anonyme, instruction [stmt], tout en texte) à [b].
+fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Unit {
+    val at = wire.beginFrame(b, 66)   // 'B'
     // corps : portail "" + instruction + formats (0) + valeurs + formats de résultat (0)
-    w = wire.writeBE32(buf, w, 4L + 1L + (stmt.size() as Long) + 1L + 2L + 2L + valuesSize(params) + 2L)
-    w = wire.writeCStr(buf, w, "")
-    w = wire.writeCStr(buf, w, stmt)
-    w = wire.writeBE16(buf, w, 0)
-    w = wire.writeBE16(buf, w, params.size())
+    wire.appendCStr(b, "")
+    wire.appendCStr(b, stmt)
+    b.appendBE16(0)
+    b.appendBE16(params.size())
     for (p in params) {
         if (p == null) {
-            w = wire.writeBE32(buf, w, -1L)
+            b.appendBE32(-1)
         } else {
-            w = wire.writeBE32(buf, w, p.size() as Long)
-            w = wire.writeRaw(buf, w, p.rawData(), p.size() as Long)
+            b.appendBE32(p.size())
+            b.appendText(p)
         }
     }
-    return wire.writeBE16(buf, w, 0)
+    b.appendBE16(0)
+    wire.endFrame(b, at)
 }
 
 // Describe du portail anonyme ('D', 'P', ""), Execute de toutes ses lignes, puis Sync.
-@unsafe
-fun writeDescribeExecuteSync(buf: Address, n: Long, describe: Bool): Long {
-    var w = n
+fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
     if (describe) {
-        w = wire.writeU8(buf, w, 68)
-        w = wire.writeBE32(buf, w, 6L)
-        w = wire.writeU8(buf, w, 80)
-        w = wire.writeCStr(buf, w, "")
+        val d = wire.beginFrame(b, 68)
+        b.append(80u8)
+        wire.appendCStr(b, "")
+        wire.endFrame(b, d)
     }
-    w = wire.writeU8(buf, w, 69)
-    w = wire.writeBE32(buf, w, 9L)
-    w = wire.writeCStr(buf, w, "")
-    w = wire.writeBE32(buf, w, 0L)
-    w = wire.writeU8(buf, w, 83)
-    return wire.writeBE32(buf, w, 4L)
+    val e = wire.beginFrame(b, 69)
+    wire.appendCStr(b, "")
+    b.appendBE32(0)
+    wire.endFrame(b, e)
+    val y = wire.beginFrame(b, 83)
+    wire.endFrame(b, y)
 }
 
 // Requête sans paramètre, protocole simple.
@@ -94,18 +92,15 @@ pub fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values
 @unsafe
 pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
     checkParams(sql, params)
-    val size = 64L + (sql.size() as Long) + valuesSize(params) + 32L
-    val buf = Memory.alloc(size)
-    var w = wire.writeU8(buf, 0L, 80)   // 'P'
-    w = wire.writeBE32(buf, w, 8L + (sql.size() as Long))
-    w = wire.writeCStr(buf, w, "")
-    w = wire.writeCStr(buf, w, sql)
-    w = wire.writeBE16(buf, w, 0)
-    w = writeBind(buf, w, "", params)
-    w = writeDescribeExecuteSync(buf, w, true)
-    val s = wire.sendAll(c, buf, w)
-    Memory.free(buf)
-    s?
+    var b = bytes.builder(64 + sql.size() + (valuesSize(params) as Int) + 32)
+    val at = wire.beginFrame(b, 80)   // 'P'
+    wire.appendCStr(b, "")
+    wire.appendCStr(b, sql)
+    b.appendBE16(0)
+    wire.endFrame(b, at)
+    writeBind(b, "", params)
+    writeDescribeExecuteSync(b, true)
+    wire.send(c, b)?
     return readAnswer(c, columns, values, nulls)
 }
 
@@ -113,18 +108,15 @@ pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns:
 // qu'une fois, `runPrepared` l'exécute ensuite.
 @unsafe
 pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
-    val size = 32L + (name.size() as Long) + (sql.size() as Long)
-    val buf = Memory.alloc(size)
-    var w = wire.writeU8(buf, 0L, 80)
-    w = wire.writeBE32(buf, w, 4L + (name.size() as Long) + 1L + (sql.size() as Long) + 1L + 2L)
-    w = wire.writeCStr(buf, w, name)
-    w = wire.writeCStr(buf, w, sql)
-    w = wire.writeBE16(buf, w, 0)
-    w = wire.writeU8(buf, w, 83)
-    w = wire.writeBE32(buf, w, 4L)
-    val s = wire.sendAll(c, buf, w)
-    Memory.free(buf)
-    s?
+    var b = bytes.builder(32 + name.size() + sql.size())
+    val at = wire.beginFrame(b, 80)   // 'P'
+    wire.appendCStr(b, name)
+    wire.appendCStr(b, sql)
+    b.appendBE16(0)
+    wire.endFrame(b, at)
+    val y = wire.beginFrame(b, 83)    // 'S'
+    wire.endFrame(b, y)
+    wire.send(c, b)?
     var columns = mutableListOf<String>()
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
@@ -136,13 +128,10 @@ pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
 // envoi). Le nombre de valeurs est imposé par l'instruction : le serveur refuse sinon.
 @unsafe
 pub fun runPrepared(c: Address, name: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
-    val size = 64L + (name.size() as Long) + valuesSize(params) + 32L
-    val buf = Memory.alloc(size)
-    var w = writeBind(buf, 0L, name, params)
-    w = writeDescribeExecuteSync(buf, w, describe)
-    val s = wire.sendAll(c, buf, w)
-    Memory.free(buf)
-    s?
+    var b = bytes.builder(64 + name.size() + (valuesSize(params) as Int) + 32)
+    writeBind(b, name, params)
+    writeDescribeExecuteSync(b, describe)
+    wire.send(c, b)?
     return readAnswer(c, columns, values, nulls)
 }
 
@@ -235,12 +224,11 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
 // CopyFail ('f') avec un message : le serveur abandonne le COPY FROM STDIN en cours.
 @unsafe
 pub fun copyFail(c: Address, why: String): Result<Unit, String> {
-    val n = 6L + (why.size() as Long)
-    val buf = Memory.alloc(n)
-    wire.writeCStr(buf, 5L, why)
-    val s = wire.sendFrame(c, buf, n, 102)
-    Memory.free(buf)
-    return s
+    var b = bytes.builder(why.size() + 6)
+    val at = wire.beginFrame(b, 102)   // 'f'
+    wire.appendCStr(b, why)
+    wire.endFrame(b, at)
+    return wire.send(c, b)
 }
 
 fun corrupt(what: String): String = "trame ${what} invalide du serveur (tronquée ou corrompue)"
