@@ -42,5 +42,4 @@ fun n(sql: String): Int = sqlscan.countParams(sql)
     testing.assertErr(sqlscan.bytesOfHexText("abc"), "sans préfixe")
     testing.assertErr(sqlscan.bytesOfHexText(""))
     testing.assertErr(sqlscan.bytesOfHexText("\\xzz"))
-    return Ok(())
 }

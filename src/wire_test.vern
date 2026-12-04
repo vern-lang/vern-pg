@@ -22,7 +22,6 @@ import wire
     testing.assertEquals(pr.a, "select")
     testing.assertEquals(pr.b, 7L)
     testing.assertEquals(b.byteAt(20) as Int, 7)
-    return Ok(())
 }
 
 @test fun frames() {
@@ -75,5 +74,4 @@ fun errorBody(withCode: Bool): bytes.ByteBuilder {
     testing.assertEquals(wire.parseError(e2.rawData(), e2.size() as Long)?, "colonne inconnue")
     // Corps tronqué au milieu du message : Err
     testing.assertErr(wire.parseError(e.rawData(), 12L))
-    return Ok(())
 }

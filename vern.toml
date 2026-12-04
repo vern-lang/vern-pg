@@ -1,7 +1,8 @@
 [package]
 module = "github.com/vern-lang/vern-pg"
 version = "0.1.0"
-description = "Pilote PostgreSQL natif en Vern (protocole v3, sans libpq) : conninfo libpq, TLS, SCRAM, transactions, COPY, LISTEN/NOTIFY"
+source = "src"
+description = "Native PostgreSQL driver for Vern (protocol v3, no libpq): libpq conninfo, TLS, SCRAM, transactions, COPY, LISTEN/NOTIFY"
 license = "MIT"
 repository = "https://github.com/vern-lang/vern-pg"
 keywords = ["postgres", "postgresql", "sql", "database", "driver"]

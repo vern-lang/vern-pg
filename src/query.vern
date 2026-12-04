@@ -121,7 +121,6 @@ pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
     readAnswer(c, columns, values, nulls)?
-    return Ok(())
 }
 
 // Exécute l'instruction préparée [name] (Bind + [Describe] + Execute + Sync, un seul

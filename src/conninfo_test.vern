@@ -15,7 +15,6 @@ fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absen
     testing.assertEquals(value(e, "password"), "a b", "espace échappé")
     val empty = conninfo.parse("")?
     testing.assertEquals(empty.size(), 0)
-    return Ok(())
 }
 
 @test fun keyValueErrors() {
@@ -44,7 +43,6 @@ fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absen
     testing.assertEquals(bare.size(), 0)
     testing.assertErr(conninfo.parse("postgresql://h/db?x=1"), "option inconnue")
     testing.assertErr(conninfo.parse("postgresql://h/%zz"), "%XX invalide")
-    return Ok(())
 }
 
 @test fun resolveExplicit(): Result<Unit, String> {
@@ -62,7 +60,6 @@ fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absen
     testing.assertContains(conninfo.resolve("host=h user=a sslmode=oui").error(), "sslmode « oui »")
     testing.assertContains(conninfo.resolve("host=h user=a connect_timeout=x").error(), "connect_timeout")
     testing.assertContains(conninfo.resolve("host=a,b user=a").error(), "plusieurs hôtes")
-    return Ok(())
 }
 
 @test fun pgpass(): Result<Unit, String> {
@@ -78,5 +75,4 @@ fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absen
     }
     val q = conninfo.resolve("host=db.example port=6543 dbname=ventes user=ada password='' passfile=${file}")?
     testing.assertEquals(q.password ?: "?", "", "password='' explicite (vide) l'emporte")
-    return Ok(())
 }

@@ -35,7 +35,6 @@ fun simple(c: Address, sql: String): Result<Unit, String> {
     if (failure != "") {
         return Err(failure)
     }
-    return Ok(())
 }
 
 @unsafe

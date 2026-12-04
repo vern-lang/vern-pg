@@ -87,7 +87,6 @@ pub fun setReadTimeout(c: Address, timeout: Duration?): Result<Unit, String> {
     if (r.isErr()) {
         return Err(r.error().message)
     }
-    return Ok(())
 }
 
 // --- Canal (clair ou TLS) ---
@@ -123,7 +122,6 @@ pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
     if (k.isErr()) {
         return Err(k.error().message)
     }
-    return Ok(())
 }
 
 // --- Écriture des trames ---
@@ -230,7 +228,6 @@ fun refill(c: Address, needed: Long): Result<Unit, String> {
         len += n
         Memory.write<Long>(c, 24L, own len)
     }
-    return Ok(())
 }
 
 // Lit la trame suivante, quelle qu'elle soit. Un ReadyForQuery ('Z') met à jour l'état
@@ -279,7 +276,6 @@ pub fun drainToReady(c: Address): Result<Unit, String> {
         val f = readFrame(c)?
         done = f.tag == 90
     }
-    return Ok(())
 }
 
 // --- File des notifications : [longueur BE32][corps de la trame 'A'] à la suite ---

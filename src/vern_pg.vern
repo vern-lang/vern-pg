@@ -149,7 +149,6 @@ fun execOn(c: Address, sql: String): Result<Unit, String> {
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
     query.runSimple(c, sql, columns, values, nulls)?
-    return Ok(())
 }
 
 @unsafe
@@ -158,7 +157,6 @@ fun execParams(c: Address, sql: String, params: List<String?>): Result<Unit, Str
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
     query.runExtended(c, sql, params, columns, values, nulls)?
-    return Ok(())
 }
 
 @unsafe
@@ -237,7 +235,6 @@ pub fun Connection.prepare(name: String, sql: String): Result<Unit, String> = qu
 @unsafe
 pub fun Connection.execPrepared(name: String, params: List<String?>): Result<Unit, String> {
     runPrepared(this.heap, name, params)?
-    return Ok(())
 }
 
 @unsafe
@@ -262,9 +259,10 @@ pub fun Connection.waitNotification(): Result<notify.Notification, String> = not
 
 // --- Transactions ---
 
-// BEGIN, corps, puis COMMIT si le corps rend Ok et ROLLBACK sinon. Une requête du corps
-// en échec dont l'erreur a été ignorée laisse la transaction en erreur : ROLLBACK et
-// Err (PostgreSQL répondrait au COMMIT par un ROLLBACK silencieux). Imbrication : Err.
+// BEGIN, corps, puis COMMIT si le corps rend Ok et ROLLBACK sinon. Le corps finit par sa
+// dernière requête (`tx.exec(...)`, sans `?`). Une requête du corps en échec dont l'erreur
+// a été ignorée laisse la transaction en erreur : ROLLBACK et Err (PostgreSQL répondrait
+// au COMMIT par un ROLLBACK silencieux). Imbrication : Err.
 @unsafe
 pub fun Connection.transaction(body: (Transaction) -> Result<Unit, String>): Result<Unit, String> {
     val c = this.heap
@@ -283,7 +281,7 @@ pub fun Connection.transaction(body: (Transaction) -> Result<Unit, String>): Res
         return Err("transaction annulée (ROLLBACK) : une requête du corps a échoué et son erreur a été ignorée ; propage-la avec `?`")
     }
     execOn(c, "COMMIT")?
-    return Ok(())
+    return r
 }
 
 @unsafe
@@ -307,7 +305,6 @@ pub fun Transaction.read(sql: String, params: List<String?>): Result<Table, Stri
 @unsafe
 pub fun Transaction.execPrepared(name: String, params: List<String?>): Result<Unit, String> {
     runPrepared(this.heap, name, params)?
-    return Ok(())
 }
 
 @unsafe

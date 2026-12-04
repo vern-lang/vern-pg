@@ -1,7 +1,7 @@
-# Projet d'exemple : utilise vern-pg comme le ferait un projet tiers, par un chemin local
-# (ailleurs : pg = "github.com/vern-lang/vern-pg@0.1").
+# Example project: uses vern-pg the way a third-party project would, through a local
+# path (elsewhere: pg = "github.com/vern-lang/vern-pg@0.1").
 [package]
-module = "exemple"
+module = "example"
 
 [dependencies]
 pg = { path = ".." }

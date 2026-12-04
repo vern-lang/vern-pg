@@ -16,7 +16,6 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertEquals("${lines}", "[1\tpomme, 2\tpoire, 3\t\\N]")
     val none = db.copyTo("COPY (SELECT 1 WHERE false) TO STDOUT")?
     testing.assertEquals(none.size(), 0)
-    return Ok(())
 }
 
 @test fun copyFromStdin(): Result<Unit, String> {
@@ -35,7 +34,6 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertEquals(db.copyFrom("COPY t2 FROM STDIN", big)?, "COPY 3000")
     val t = db.read("SELECT count(*), max(name) FROM t2")?
     testing.assertEquals(t.get(0, 0), "3002")
-    return Ok(())
 }
 
 @test fun copyErrors(): Result<Unit, String> {
@@ -50,5 +48,4 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertErr(db.exec("COPY t3 FROM STDIN"), "COPY FROM STDIN par exec : abandonné")
     val after = db.read("SELECT count(*) FROM t3")?
     testing.assertEquals(after.get(0, 0), "0", "connexion réutilisable")
-    return Ok(())
 }

@@ -215,7 +215,6 @@ fun scramFinal(body: Address, len: Long, state: Scram): Result<Unit, String> {
     if (!crypto.constantTimeEquals(Bytes.fromText(computed), Bytes.fromText(expected))) {
         return Err("SCRAM : signature du serveur invalide (serveur usurpé ?)")
     }
-    return Ok(())
 }
 
 // --- Démarrage complet ---
@@ -272,5 +271,4 @@ pub fun handshake(c: Address, params: List<String>, user: String, password: Stri
         }
         // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse : ignorés
     }
-    return Ok(())
 }
