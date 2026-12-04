@@ -16,9 +16,6 @@ Vern: protocol v3 over `net` and `net.tls`, no libpq.
 pg = "github.com/vern-lang/vern-pg@0.1"
 ```
 
-Until `vern` ships with a default registry, set
-`VERN_REGISTRY=https://packages.vern-lang.org`.
-
 ## Example
 
 ```vern
@@ -69,8 +66,7 @@ VERN_PG_URL="host=/var/run/postgresql dbname=postgres" ./run.sh   # with a serve
 ```
 
 To release a version, set the same number in `vern.toml` and in `version()`
-(`src/vern_pg.vern`), push the `v<version>` tag, then run
-`vern publish --registry https://packages.vern-lang.org`.
+(`src/vern_pg.vern`), push the `v<version>` tag, then run `vern publish`.
 
 ## License
 
