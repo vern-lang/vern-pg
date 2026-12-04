@@ -1,5 +1,5 @@
-// pgnatif.sqlscan : analyse lexicale du SQL côté client (pure, sans serveur), pour le
-// pilote pgnatif.
+// sqlscan (vern-pg) : analyse lexicale du SQL côté client (pure, sans serveur), pour le
+// pilote vern-pg.
 //
 // - `countParams(sql)` : compte les références $1, $2... qui ne sont PAS dans un
 //   littéral : chaîne '...' (échappement '' = deux apostrophes), identifiant "..."
@@ -12,7 +12,7 @@
 //   ex. "\xdeadbeef") en `Bytes`.
 //
 // Tout est pur (String / Bytes seulement) : aucune ressource, pas de @unsafe.
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 // --- Classes d'octets (codes ASCII) ---
 

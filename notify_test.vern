@@ -1,17 +1,17 @@
-// Tests de pgnatif.notify contre un vrai serveur (PGNATIF_URL ; sans elle : rien à
+// Tests de notify contre un vrai serveur (VERN_PG_URL ; sans elle : rien à
 // vérifier) : LISTEN sur une connexion, NOTIFY depuis une autre ou depuis la même
 // (notification reçue pendant la requête, mise en file), délai d'attente.
 import testing
-import pgnatif.api
+import vern_pg as pg
 
-fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
 
 @test fun listenNotify(): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db1 = api.connect(url())?
-    val db2 = api.connect(url())?
+    val db1 = pg.connect(url())?
+    val db2 = pg.connect(url())?
     db1.listen("canal_test")?
     db2.exec("NOTIFY canal_test, 'bonjour'")?
     val n = db1.waitNotification()?
@@ -34,7 +34,7 @@ fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.listen("soi")?
     // La notification arrive dans la réponse du NOTIFY lui-même : elle est mise en file.
     db.exec("NOTIFY soi, 'un'")?
@@ -50,7 +50,7 @@ fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.listen("silence")?
     db.setReadTimeout(Duration.fromMillis(200L))?
     val r = db.waitNotification()

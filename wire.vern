@@ -1,9 +1,9 @@
-// pgnatif.wire : couche basse du pilote PostgreSQL pgnatif (protocole v3, chapitre 55 de
-// la documentation PostgreSQL), écrite en Kern au-dessus de `net` et `net.tls`.
+// wire (vern-pg) : couche basse du pilote PostgreSQL vern-pg (protocole v3, chapitre 55 de
+// la documentation PostgreSQL), écrite en Vern au-dessus de `net` et `net.tls`.
 //
 // - Bloc de connexion (tas) : état du socket, tampon de lecture, mode TLS, état de la
 //   transaction (octet du dernier ReadyForQuery), file des notifications reçues pendant
-//   une requête. Toutes les fonctions prennent son adresse ; pgnatif le possède
+//   une requête. Toutes les fonctions prennent son adresse ; vern-pg le possède
 //   (`Connection`, libéré par `@drop`) et le prête (`Transaction`).
 // - Écriture des trames : dans un `bytes.ByteBuilder` (tampon qui grandit, libéré par
 //   son `@drop` : aucune taille à calculer ni `free` à écrire) ; `beginFrame` écrit le
@@ -14,7 +14,7 @@
 //   valide jusqu'au `readFrame` suivant. Toute lecture dans un corps est bornée par sa
 //   longueur : une trame tronquée ou corrompue rend `Err`, jamais une lecture hors trame.
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import sys.libc
 import net.socket
@@ -143,7 +143,7 @@ pub fun endFrame(mut b: bytes.ByteBuilder, at: Int): Unit {
     b.setBE32(at, b.size() - at)
 }
 
-// Texte terminé par zéro (une `String` Kern n'a jamais d'octet nul).
+// Texte terminé par zéro (une `String` Vern n'a jamais d'octet nul).
 pub fun appendCStr(mut b: bytes.ByteBuilder, s: String): Unit {
     b.appendText(s)
     b.append(0u8)

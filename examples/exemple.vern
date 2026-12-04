@@ -1,13 +1,13 @@
-// Exemple d'utilisation de pgnatif : la conninfo vient du premier argument, sinon de
-// PGNATIF_URL, sinon des variables PG* (comme libpq).
+// Exemple d'utilisation de vern-pg : la conninfo vient du premier argument, sinon de
+// VERN_PG_URL, sinon des variables PG* (comme libpq).
 //
 //   KERN_LIB=$PWD kern run exemple.kern "host=127.0.0.1 dbname=kern user=kern"
-import pgnatif.api
+import pg
 
 fun main(args: List<String>): Result<Unit, String> {
-    val info = if (args.size() > 0) { args.get(0) } else { getenv("PGNATIF_URL").unwrapOr("") }
-    val db = api.connect(info)?
-    println("connecté (${api.version()})")
+    val info = if (args.size() > 0) { args.get(0) } else { getenv("VERN_PG_URL").unwrapOr("") }
+    val db = pg.connect(info)?
+    println("connecté (${pg.version()})")
     db.exec("CREATE TEMP TABLE fruits (id int, nom text, note text)")?
     db.transaction({ tx ->
         tx.exec("INSERT INTO fruits VALUES ($1, $2, $3)", listOf<String?>("1", "pomme", "croquante"))?

@@ -1,9 +1,9 @@
-// pgnatif.api : pilote PostgreSQL natif, écrit en Kern (protocole v3 au-dessus de `net`
+// vern_pg : pilote PostgreSQL natif, écrit en Vern (protocole v3 au-dessus de `net`
 // et `net.tls`, sans libpq ni autre bibliothèque C que libssl pour TLS).
 //
 // - `connect(conninfo)` : chaîne de connexion libpq (`host=... dbname=... user=...` ou
 //   URI `postgresql://...`), variables PG* et ~/.pgpass, sockets Unix, `sslmode`
-//   (`pgnatif.conninfo`, `pgnatif.session`). Authentification trust, password, md5,
+//   (`conninfo`, `session`). Authentification trust, password, md5,
 //   scram-sha-256. Une connexion refusée est un `Err` avec un message clair.
 // - `Connection` se ferme toute seule en fin de portée (`@drop` : Terminate puis
 //   fermeture du canal) ; `close(own db)` la ferme plus tôt.
@@ -19,15 +19,15 @@
 // convertie par PostgreSQL selon le type de la colonne. `Row.get(i)` lit un NULL SQL
 // comme une chaîne vide ; `Row.column(nom)` le rend `null`.
 
-import pgnatif.wire
-import pgnatif.query
-import pgnatif.sqlscan
-import pgnatif.conninfo
-import pgnatif.session
-import pgnatif.pgcopy
-import pgnatif.notify
+import wire
+import query
+import sqlscan
+import conninfo
+import session
+import pgcopy
+import notify
 
-// Connexion ouverte : bloc de connexion (`pgnatif.wire`), libéré par `@drop`.
+// Connexion ouverte : bloc de connexion (`wire`), libéré par `@drop`.
 pub struct Connection {
     val heap: Address
 }
@@ -112,7 +112,7 @@ pub fun Table.columnIndex(name: String): Result<Int, String> = indexIn(columns, 
 
 // --- Connexion ---
 
-// Connexion décrite par [info] (voir `pgnatif.conninfo`).
+// Connexion décrite par [info] (voir `conninfo`).
 @unsafe
 pub fun connect(info: String): Result<Connection, String> {
     val p = conninfo.resolve(info)?
@@ -317,4 +317,4 @@ pub fun Transaction.readPrepared(name: String, params: List<String?>): Result<Ta
 pub fun Transaction.copyFrom(sql: String, data: String): Result<String, String> = pgcopy.copyFrom(this.heap, sql, data)
 
 // Version du pilote.
-pub fun version(): String = "pgnatif 0.2.0"
+pub fun version(): String = "vern-pg 0.1.0"

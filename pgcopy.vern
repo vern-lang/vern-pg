@@ -1,5 +1,5 @@
-// pgnatif.pgcopy : protocole COPY de PostgreSQL (CopyOut / CopyIn), au-dessus de
-// `pgnatif.wire` : 'H' CopyOutResponse, 'G' CopyInResponse, 'd' CopyData, 'c' CopyDone,
+// pgcopy (vern-pg) : protocole COPY de PostgreSQL (CopyOut / CopyIn), au-dessus de
+// `wire` : 'H' CopyOutResponse, 'G' CopyInResponse, 'd' CopyData, 'c' CopyDone,
 // 'f' CopyFail, 'C' CommandComplete, 'E' ErrorResponse, 'Z' ReadyForQuery.
 //
 // - copyTo(c, sql) : « COPY ... TO STDOUT » (protocole simple) ; rend les lignes reçues.
@@ -8,11 +8,11 @@
 //   (ex. "COPY 3").
 //
 // Après une erreur, les trames sont lues jusqu'au 'Z' : la connexion reste utilisable.
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import bytes
-import pgnatif.wire
-import pgnatif.query
+import wire
+import query
 
 // Ajoute à [lines] les lignes complètes de [text] ; rend le reste (ligne inachevée).
 fun splitLines(text: String, mut lines: List<String>): String {

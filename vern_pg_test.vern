@@ -1,28 +1,28 @@
-// Tests de pgnatif.api contre un vrai serveur : la conninfo est lue dans PGNATIF_URL ;
+// Tests de vern_pg contre un vrai serveur : la conninfo est lue dans VERN_PG_URL ;
 // sans elle, ces tests ne vérifient rien et réussissent. Chaque test a sa connexion et
 // ses tables TEMP : ils tournent en parallèle sans se gêner. Ils reprennent les
-// scénarios des anciens tests du module `pg` (libpq) du dépôt Kern : requêtes, NULL,
+// scénarios des anciens tests du module `pg` (libpq) du dépôt Vern : requêtes, NULL,
 // paramètres, lecture en bloc, lignes vers structs, transactions, fuites (ASan).
 import testing
-import pgnatif.api
+import vern_pg as pg
 
-fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
 
 // Première cellule du résultat.
-fun scalar(db: api.Connection, sql: String): Result<String, String> {
+fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     val t = db.read(sql)?
     return Ok(t.get(0, 0))
 }
 
 @test fun versionText() {
-    testing.assertStartsWith(api.version(), "pgnatif ")
+    testing.assertStartsWith(pg.version(), "vern-pg ")
 }
 
 @test fun selectOne(): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     val rows = db.query("SELECT 1")?
     testing.assertEquals(rows.size(), 1)
     testing.assertEquals(rows.get(0).get(0), "1")
@@ -34,7 +34,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t (id int, name text, note text)")?
     db.exec("INSERT INTO t VALUES (1, 'pomme', NULL), (2, 'poire', 'mûre')")?
     val rows = db.query("SELECT id, name, note FROM t ORDER BY id")?
@@ -56,7 +56,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE u (id serial, name text)")?
     val evil = "x'); DROP TABLE u; --"
     db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>("Ada"))?
@@ -85,7 +85,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE tb (id integer, nom text)")?
     db.exec("INSERT INTO tb VALUES (1, 'Ada'), (2, NULL), (3, 'Bob')")?
     val t = db.read("SELECT id, nom FROM tb ORDER BY id")?
@@ -104,7 +104,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     val e = db.exec("SELEC 1")
     testing.assertErr(e)
     testing.assertContains(e.error(), "SELEC")
@@ -123,7 +123,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     var i = 0
     while (i < 1000) {
         val rows = db.query("SELECT 1, 'x'")?
@@ -149,7 +149,7 @@ fun scalar(db: api.Connection, sql: String): Result<String, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE p (id int PRIMARY KEY, name text)")?
     db.prepare("ins_p", "INSERT INTO p VALUES ($1, $2)")?
     db.execPrepared("ins_p", listOf<String?>("6", "prep1"))?
@@ -177,7 +177,7 @@ struct Client {
     val age: Int?
 }
 
-fun fromRow(l: api.Row): Result<Client, String> {
+fun fromRow(l: pg.Row): Result<Client, String> {
     val idText = l.column("id")? ?: ""
     val name = l.column("nom")? ?: ""
     var age: Int? = null
@@ -192,7 +192,7 @@ fun fromRow(l: api.Row): Result<Client, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE clients (id Int, nom Text, age Int)")?
     db.exec("INSERT INTO clients VALUES (1, 'Ada', 36), (2, 'Bob', NULL)")?
     var out = ""
@@ -210,7 +210,7 @@ fun fromRow(l: api.Row): Result<Client, String> {
 
 fun failure(): Result<Unit, String> = Err("annulation demandée")
 
-fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
+fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
     tx.exec("INSERT INTO t23 VALUES ($1)", listOf<String?>(n.toString()))?
     return Ok(())
 }
@@ -219,7 +219,7 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE acc (id Int, solde Int)")?
     db.exec("INSERT INTO acc VALUES (1, 100), (2, 0)")?
     db.transaction({ tx ->
@@ -253,7 +253,7 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t23 (id Int, solde Int)")?
     db.exec("INSERT INTO t23 VALUES (1, 100)")?
     val r = db.transaction({ tx ->
@@ -272,11 +272,11 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("BEGIN")?
     testing.assertEquals(db.transaction({ tx -> Ok(Unit) }).error(), "transaction imbriquée refusée en v1 (SAVEPOINT prévu plus tard)", "BEGIN manuel")
     db.exec("ROLLBACK")?
-    // Depuis l'écriture de `transaction` en Kern, l'imbrication par lambda est refusée à
+    // Depuis l'écriture de `transaction` en Vern, l'imbrication par lambda est refusée à
     // l'exécution (et non plus à la compilation) : la transaction externe est annulée.
     val r = db.transaction({ tx ->
         db.transaction({ tx2 -> Ok(Unit) })?
@@ -291,7 +291,7 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE p23 (id Int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)")?
     val r = db.transaction({ tx ->
         tx.exec("INSERT INTO p23 VALUES (1)")?
@@ -308,7 +308,7 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t23 (id Int)")?
     var counter = 0
     val name = "lot23"
@@ -339,9 +339,9 @@ fun helper(tx: api.Transaction, n: Int): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
-    api.close(own db)?
-    val again = api.connect(url())?
+    val db = pg.connect(url())?
+    pg.close(own db)?
+    val again = pg.connect(url())?
     testing.assertEquals(scalar(again, "SELECT 2")?, "2")
     return Ok(())
 }

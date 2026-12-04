@@ -1,7 +1,7 @@
-// Tests de pgnatif.sqlscan (purs, sans serveur) : références $n hors littéraux et
+// Tests de sqlscan (purs, sans serveur) : références $n hors littéraux et
 // décodage des cellules bytea.
 import testing
-import pgnatif.sqlscan
+import sqlscan
 
 fun n(sql: String): Int = sqlscan.countParams(sql)
 

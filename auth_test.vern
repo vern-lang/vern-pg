@@ -1,8 +1,8 @@
-// Tests de pgnatif.auth sans serveur : mot de passe md5 (référence calculée par
+// Tests d'auth sans serveur : mot de passe md5 (référence calculée par
 // Python hashlib), champs et nonce SCRAM.
 import testing
 import bytes
-import pgnatif.auth
+import auth
 
 @test @unsafe fun md5Password() {
     // md5(md5("pass" + "kern") + sel 01 02 03 04), le sel suivant le code 5 de la trame 'R'

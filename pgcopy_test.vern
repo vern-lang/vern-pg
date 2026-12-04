@@ -1,15 +1,15 @@
-// Tests de pgnatif.pgcopy contre un vrai serveur (PGNATIF_URL ; sans elle : rien à
+// Tests de pgcopy contre un vrai serveur (VERN_PG_URL ; sans elle : rien à
 // vérifier) : COPY TO STDOUT, COPY FROM STDIN (dont plus de 32 Ko), erreurs.
 import testing
-import pgnatif.api
+import vern_pg as pg
 
-fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
+fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
 
 @test fun copyToStdout(): Result<Unit, String> {
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t_copy (id int, name text)")?
     db.exec("INSERT INTO t_copy VALUES (1, 'pomme'), (2, 'poire'), (3, NULL)")?
     val lines = db.copyTo("COPY (SELECT id, name FROM t_copy ORDER BY id) TO STDOUT")?
@@ -23,7 +23,7 @@ fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t2 (id int, name text)")?
     testing.assertEquals(db.copyFrom("COPY t2 FROM STDIN", "1\ta\n2\tb\n")?, "COPY 2")
     // plus de 32 Ko : plusieurs trames CopyData
@@ -42,7 +42,7 @@ fun url(): String = getenv("PGNATIF_URL").unwrapOr("")
     if (url().isEmpty()) {
         return Ok(())
     }
-    val db = api.connect(url())?
+    val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t3 (id int)")?
     testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "pas un entier\n").error(), "integer")
     testing.assertContains(db.copyTo("COPY t3 FROM STDIN").error(), "copyFrom")

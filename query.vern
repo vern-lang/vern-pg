@@ -1,4 +1,4 @@
-// pgnatif.query : requêtes du pilote pgnatif, au-dessus de `pgnatif.wire`.
+// query (vern-pg) : requêtes du pilote vern-pg, au-dessus de `wire`.
 //
 // - Protocole simple ('Q', comme PQexec de libpq) pour une requête sans paramètre : une
 //   seule trame, plusieurs instructions séparées par `;` admises.
@@ -9,11 +9,11 @@
 // - Les réponses s'accumulent dans les listes de l'appelant (noms de colonnes, valeurs
 //   à plat, drapeaux NULL), sans copie intermédiaire. Tout est en texte (format 0).
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import bytes
-import pgnatif.wire
-import pgnatif.sqlscan
+import wire
+import sqlscan
 
 // Ce que rend une requête en plus des listes : lignes lues et étiquette du dernier
 // CommandComplete (ex. "SELECT 3", "INSERT 0 1").

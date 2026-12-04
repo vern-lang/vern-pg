@@ -1,4 +1,4 @@
-// pgnatif.conninfo : analyse d'une chaîne de connexion PostgreSQL, compatible avec libpq.
+// conninfo (vern-pg) : analyse d'une chaîne de connexion PostgreSQL, compatible avec libpq.
 //
 // - Forme `clé=valeur` séparée par des espaces ; une valeur peut être entre apostrophes
 //   ('mot de passe'), `\'` et `\\` y échappent. Forme URI :
@@ -15,7 +15,7 @@
 //   /tmp), port 5432, utilisateur $USER, base du nom de l'utilisateur, sslmode `prefer`.
 //   Sans mot de passe, `~/.pgpass` (ou `passfile`) est consulté.
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import io.fs
 

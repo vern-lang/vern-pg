@@ -1,9 +1,9 @@
-// Tests de pgnatif.wire sans serveur : écriture (`bytes.ByteBuilder`, aides de trame) et
+// Tests de wire sans serveur : écriture (`bytes.ByteBuilder`, aides de trame) et
 // relecture des entiers gros-boutistes et des textes, lectures bornées par la longueur
 // du corps, ErrorResponse.
 import testing
 import bytes
-import pgnatif.wire
+import wire
 
 @test @unsafe fun roundTrip(): Result<Unit, String> {
     var b = bytes.builder()

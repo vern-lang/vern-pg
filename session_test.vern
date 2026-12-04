@@ -1,4 +1,4 @@
-// Tests de pgnatif.session sans vrai serveur : politique `sslmode`, connexion refusée,
+// Tests de session sans vrai serveur : politique `sslmode`, connexion refusée,
 // et robustesse face à un FAUX serveur PostgreSQL (boucle locale, port libre) qui envoie
 // des trames tronquées ou corrompues. Chaque scénario doit rendre un `Err` propre (pas
 // de panique ni d'accès hors trame sous ASan) ; après une erreur bien formée du serveur,
@@ -7,9 +7,9 @@ import testing
 import net
 import net.socket
 import bytes
-import pgnatif.api
-import pgnatif.wire
-import pgnatif.session
+import vern_pg as pg
+import wire
+import session
 
 @test fun sslmodePolicy() {
     val d = session.policyOf("disable", "")
@@ -27,13 +27,13 @@ import pgnatif.session
 
 @test fun connectionRefused() {
     // Port 1 de la boucle locale : rien n'y écoute.
-    val r = api.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2")
+    val r = pg.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2")
     testing.assertErr(r)
     val e = r.error()
     testing.assertContains(e, "127.0.0.1")
     testing.assertContains(e, "refused")
-    testing.assertContains(api.connect("ceci n'est pas une conninfo").error(), "conninfo invalide")
-    testing.assertContains(api.connect("host=/pgnatif-absent port=5432 user=kern").error(), "/pgnatif-absent/.s.PGSQL.5432")
+    testing.assertContains(pg.connect("ceci n'est pas une conninfo").error(), "conninfo invalide")
+    testing.assertContains(pg.connect("host=/vern-pg-absent port=5432 user=kern").error(), "/vern-pg-absent/.s.PGSQL.5432")
 }
 
 // --- Faux serveur ---
@@ -207,7 +207,7 @@ fun fakeServer(own l: net.TcpListener, count: Int): Unit {
 
 @unsafe
 fun scenario(port: Int, s: Int): String {
-    val db = api.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").unwrap()
+    val db = pg.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").unwrap()
     val r = db.query("SELECT 1")
     if (r.isOk()) {
         testing.fail("scénario ${s} : Err attendu")
@@ -235,5 +235,5 @@ fun scenario(port: Int, s: Int): String {
     testing.assertContains(scenario(port, 4), "DataRow invalide")
     testing.assertContains(scenario(port, 5), "sans zéro final")
     testing.assertContains(scenario(port, 6), "longueur 2")
-    server.join()
+    server.await()
 }

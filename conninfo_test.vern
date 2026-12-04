@@ -1,6 +1,6 @@
-// Tests de pgnatif.conninfo : formes clé=valeur et URI, erreurs, ~/.pgpass, défauts.
+// Tests de conninfo : formes clé=valeur et URI, erreurs, ~/.pgpass, défauts.
 import testing
-import pgnatif.conninfo
+import conninfo
 
 fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absent>")
 
@@ -66,12 +66,12 @@ fun value(m: Map<String, String>, k: String): String = m.getOrDefault(k, "<absen
 }
 
 @test fun pgpass(): Result<Unit, String> {
-    val file = "${getenv("TMPDIR").unwrapOr("/tmp")}/pgnatif-pgpass-test-${getenv("USER").unwrapOr("x")}"
+    val file = "${getenv("TMPDIR").unwrapOr("/tmp")}/vern-pg-pgpass-test-${getenv("USER").unwrapOr("x")}"
     File.writeText(file, "# commentaire\nautre:5432:*:ada:non\ndb.example:*:ventes:ada:oui\\:vraiment\nlocalhost:5433:*:*:sock\n").unwrap()
     testing.assertEquals(conninfo.passwordFromFile(file, "db.example", 6543, "ventes", "ada") ?: "?", "oui:vraiment")
     testing.assertNull(conninfo.passwordFromFile(file, "db.example", 6543, "autre", "ada"))
     testing.assertEquals(conninfo.passwordFromFile(file, "/tmp/kpg", 5433, "kern", "bob") ?: "?", "sock", "socket Unix = localhost")
-    testing.assertNull(conninfo.passwordFromFile("/pgnatif-absent/.pgpass", "h", 1, "d", "u"))
+    testing.assertNull(conninfo.passwordFromFile("/vern-pg-absent/.pgpass", "h", 1, "d", "u"))
     val p = conninfo.resolve("host=db.example port=6543 dbname=ventes user=ada passfile=${file}")?
     if (getenv("PGPASSWORD").unwrapOr("").isEmpty()) {
         testing.assertEquals(p.password ?: "?", "oui:vraiment", "passfile consulté sans mot de passe")

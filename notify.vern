@@ -1,13 +1,13 @@
-// pgnatif.notify : LISTEN / UNLISTEN et attente des notifications (NotificationResponse
+// notify (vern-pg) : LISTEN / UNLISTEN et attente des notifications (NotificationResponse
 // 'A' : pid BE32 du serveur émetteur, canal et contenu, deux textes terminés par zéro).
 //
 // Une notification reçue pendant une requête est mise en file par `wire.readFrame` ;
 // `waitNotification` rend d'abord celles de la file, puis attend la suivante. À appeler
 // hors requête ; `Connection.setReadTimeout` borne l'attente.
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
-import pgnatif.wire
+import wire
 
 // Notification reçue : canal, contenu (vide si le NOTIFY n'en avait pas), pid du
 // processus serveur émetteur.

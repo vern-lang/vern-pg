@@ -1,0 +1,7 @@
+# Projet d'exemple : utilise vern-pg comme le ferait un projet tiers, par un chemin local
+# (ailleurs : pg = "github.com/vern-lang/vern-pg@0.1").
+[package]
+module = "exemple"
+
+[dependencies]
+pg = { path = ".." }

@@ -1,4 +1,4 @@
-// pgnatif.session : ouverture d'une session PostgreSQL, comme libpq.
+// session (vern-pg) : ouverture d'une session PostgreSQL, comme libpq.
 //
 // - Canal : socket Unix si l'hôte est un dossier (`<dossier>/.s.PGSQL.<port>`), sinon
 //   TCP (`connect_timeout` borne l'établissement).
@@ -6,17 +6,17 @@
 //   lu, rien de plus : un octet injecté avant la poignée de main ne peut pas se glisser
 //   dans le flux chiffré, cf. CVE-2021-23222), puis `net.tls` sur le même descripteur si
 //   le serveur répond 'S'. La politique vient de `sslmode` (voir `policyOf`).
-// - Démarrage et authentification (`pgnatif.auth`) jusqu'au premier ReadyForQuery.
+// - Démarrage et authentification (`auth`) jusqu'au premier ReadyForQuery.
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import net
 import net.socket
 import net.tls
 import bytes
-import pgnatif.wire
-import pgnatif.auth
-import pgnatif.conninfo
+import wire
+import auth
+import conninfo
 
 // Politique TLS d'une connexion TCP.
 pub struct Policy {
@@ -46,7 +46,7 @@ pub fun policyOf(sslmode: String, rootcert: String): Policy {
     return Policy { probe = true, required = false, verify = false, verifyHost = false }
 }
 
-// Ouvre le canal et authentifie : rend le bloc de connexion (`pgnatif.wire`), à fermer
+// Ouvre le canal et authentifie : rend le bloc de connexion (`wire`), à fermer
 // par `wire.close`.
 @unsafe
 pub fun open(p: conninfo.Params, policy: Policy): Result<Address, String> {

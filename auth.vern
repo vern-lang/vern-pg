@@ -1,17 +1,17 @@
-// pgnatif.auth : démarrage de session du pilote pgnatif (StartupMessage) et
+// auth (vern-pg) : démarrage de session du pilote vern-pg (StartupMessage) et
 // authentifications du protocole v3 : `trust`, `password` (en clair), `md5` et
 // `scram-sha-256` complet (RFC 5802/7677, signature du serveur vérifiée), avec ou sans
 // TLS. La cryptographie vient de la bibliothèque standard (`crypto`, `crypto.rand`,
 // `encoding.base64`). GSS et SSPI sont refusés.
 //
-// Bibliothèque interne : son API peut changer ; utiliser `pgnatif.api`.
+// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
 
 import net.socket
 import crypto
 import crypto.rand
 import encoding.base64
 import bytes
-import pgnatif.wire
+import wire
 
 // PBKDF2-HMAC-SHA-256 d'OpenSSL (libcrypto, déjà liée pour TLS) : instructions SHA-NI.
 @extern(lib = "crypto")
