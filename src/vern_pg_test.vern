@@ -1,14 +1,12 @@
-// Tests de vern_pg contre un vrai serveur : la conninfo est lue dans VERN_PG_URL ;
-// sans elle, ces tests ne vérifient rien et réussissent. Chaque test a sa connexion et
-// ses tables TEMP : ils tournent en parallèle sans se gêner. Ils reprennent les
-// scénarios des anciens tests du module `pg` (libpq) du dépôt Vern : requêtes, NULL,
-// paramètres, lecture en bloc, lignes vers structs, transactions, fuites (ASan).
+// vern_pg tests against a real server (conninfo from VERN_PG_URL; without it they pass
+// without checking anything). Each test has its own connection and TEMP tables.
+// Covers queries, NULL, parameters, bulk reads, structs, transactions and leaks (ASan).
 import testing
 import vern_pg as pg
 
 fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
 
-// Première cellule du résultat.
+// First cell of the result.
 fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     val t = db.read(sql)?
     return Ok(t.get(0, 0))
@@ -42,12 +40,12 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     testing.assertEquals(first.size(), 3)
     testing.assertEquals(first.get(0), "1")
     testing.assertEquals(first.name(1), "name")
-    testing.assertEquals(first.get(2), "", "NULL lu comme chaîne vide par get")
-    testing.assertNull(first.column("note")?, "NULL par column")
+    testing.assertEquals(first.get(2), "", "NULL read as empty string by get")
+    testing.assertNull(first.column("note")?, "NULL from column")
     testing.assertTrue(first.columnIsNull("note")?)
-    testing.assertEquals(rows.get(1).column("note")? ?: "?", "mûre", "texte UTF-8")
+    testing.assertEquals(rows.get(1).column("note")? ?: "?", "mûre", "UTF-8 text")
     testing.assertFalse(rows.get(1).columnIsNull("note")?)
-    testing.assertEquals(first.column("absente").error(), "colonne inconnue : absente")
+    testing.assertEquals(first.column("absente").error(), "unknown column: absente")
 }
 
 @test fun parametersAreNotInjected(): Result<Unit, String> {
@@ -60,18 +58,18 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>("Ada"))?
     db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>(evil))?
     val rows = db.query("SELECT name FROM u WHERE name = $1", listOf<String?>(evil))?
-    testing.assertEquals(rows.size(), 1, "la valeur est une donnée, pas du SQL")
+    testing.assertEquals(rows.size(), 1, "the value is data, not SQL")
     testing.assertEquals(rows.get(0).get(0), evil)
     val both = db.query("SELECT name FROM u WHERE name = $1 OR name = $2 ORDER BY id", listOf<String?>("Ada", evil))?
     testing.assertEquals(both.size(), 2)
-    // NULL sortant (longueur -1 dans le Bind), et $n dans un littéral ignoré
+    // outgoing NULL (length -1 in the Bind), and $n inside a literal is ignored
     db.exec("INSERT INTO u (name) VALUES ($1)", listOf<String?>(null))?
     val nulls = db.read("SELECT count(*) FROM u WHERE name IS NULL")?
     testing.assertEquals(nulls.get(0, 0), "1")
     val lit = db.query("SELECT '$1' AS text, $1::int AS n", listOf<String?>("9"))?
     testing.assertEquals(lit.get(0).get(0), "$1")
     testing.assertEquals(lit.get(0).get(1), "9")
-    // requête écrite en bloc brut
+    // query written as a raw block
     val raw = db.query("""
         SELECT name FROM u WHERE name = $1
     """.trimIndent(), listOf<String?>("Ada"))?
@@ -86,10 +84,10 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     db.exec("CREATE TEMP TABLE tb (id integer, nom text)")?
     db.exec("INSERT INTO tb VALUES (1, 'Ada'), (2, NULL), (3, 'Bob')")?
     val t = db.read("SELECT id, nom FROM tb ORDER BY id")?
-    testing.assertEquals("${t.rowCount} x ${t.columnCount()} : ${t.columns}", "3 x 2 : [id, nom]")
+    testing.assertEquals("${t.rowCount} x ${t.columnCount()}: ${t.columns}", "3 x 2: [id, nom]")
     testing.assertEquals("${t.get(1, 0)}|${t.get(1, 1)}|${t.isNull(1, 1)}", "2||true")
     testing.assertEquals(t.columnIndex("nom")?, 1)
-    testing.assertEquals(t.columnIndex("age").error(), "colonne inconnue : age")
+    testing.assertEquals(t.columnIndex("age").error(), "unknown column: age")
     val t2 = db.read("SELECT id FROM tb WHERE id > $1 ORDER BY id", listOf<String?>("2"))?
     testing.assertEquals("${t2.values}", "[3]")
     val empty = db.read("SELECT id FROM tb WHERE id < 0")?
@@ -109,7 +107,7 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     val m = missing.error()
     testing.assertContains(m, "table_inexistante")
     testing.assertContains(m, "(code 42P01)")
-    // La connexion reste utilisable après une erreur.
+    // The connection stays usable after an error.
     val one = db.query("SELECT 1")?
     testing.assertEquals(one.size(), 1)
 }
@@ -152,8 +150,8 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     val t = db.readPrepared("sel_p", listOf<String?>("7"))?
     testing.assertEquals(t.get(0, 0), "7")
     testing.assertTrue(t.isNull(0, 1))
-    testing.assertErr(db.execPrepared("ins_p", listOf<String?>("6", "doublon")), "clé dupliquée")
-    testing.assertErr(db.prepare("bad", "SELEC"), "erreur de syntaxe à la préparation")
+    testing.assertErr(db.execPrepared("ins_p", listOf<String?>("6", "doublon")), "duplicate key")
+    testing.assertErr(db.prepare("bad", "SELEC"), "syntax error at prepare")
     db.exec("CREATE TEMP TABLE b (data bytea)")?
     db.exec("INSERT INTO b VALUES ($1::bytea)", listOf<String?>("\\x00ff10"))?
     val rows = db.query("SELECT data FROM b")?
@@ -162,7 +160,7 @@ fun scalar(db: pg.Connection, sql: String): Result<String, String> {
     testing.assertEquals(bytes.byteAt(1) as Int, 255)
 }
 
-// --- Lignes vers structs (mapping explicite par nom de colonne) ---
+// Rows to structs, with an explicit mapping by column name.
 
 struct Client {
     val id: Int
@@ -195,12 +193,10 @@ fun fromRow(l: pg.Row): Result<Client, String> {
     }
     testing.assertEquals(out, "Client(1, Ada, 36) Client(2, Bob, null) ")
     val partial = db.query("SELECT id FROM clients")?
-    testing.assertEquals(fromRow(partial.get(0)).error(), "colonne inconnue : nom")
+    testing.assertEquals(fromRow(partial.get(0)).error(), "unknown column: nom")
 }
 
-// --- Transactions ---
-
-fun failure(): Result<Unit, String> = Err("annulation demandée")
+fun failure(): Result<Unit, String> = Err("cancellation requested")
 
 fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
     tx.exec("INSERT INTO t23 VALUES ($1)", listOf<String?>(n.toString()))?
@@ -222,7 +218,7 @@ fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
         tx.exec("UPDATE acc SET solde = 0 WHERE id = 1")?
         failure()
     })
-    testing.assertEquals(r.error(), "annulation demandée", "l'Err du corps est rendu tel quel")
+    testing.assertEquals(r.error(), "cancellation requested", "the body's Err is returned as is")
     val q = db.transaction({ tx ->
         tx.exec("UPDATE acc SET solde = 0 WHERE id = 1")?
         tx.exec("UPDATE table_inexistante_23 SET x = 1")
@@ -249,8 +245,8 @@ fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
         val ignored = tx.exec("UPDATE table_inexistante_23 SET x = 1")
         Ok(())
     })
-    testing.assertStartsWith(r.error(), "transaction annulée")
-    testing.assertEquals(scalar(db, "SELECT solde FROM t23")?, "100", "pas de faux COMMIT")
+    testing.assertStartsWith(r.error(), "transaction rolled back")
+    testing.assertEquals(scalar(db, "SELECT solde FROM t23")?, "100", "no false COMMIT")
     db.transaction({ tx -> tx.exec("UPDATE t23 SET solde = 7") })?
     testing.assertEquals(scalar(db, "SELECT solde FROM t23")?, "7")
 }
@@ -261,15 +257,15 @@ fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
     }
     val db = pg.connect(url())?
     db.exec("BEGIN")?
-    testing.assertEquals(db.transaction({ tx -> Ok(()) }).error(), "transaction imbriquée refusée en v1 (SAVEPOINT prévu plus tard)", "BEGIN manuel")
+    testing.assertEquals(db.transaction({ tx -> Ok(()) }).error(), "nested transactions not supported in v1 (SAVEPOINT planned later)", "manual BEGIN")
     db.exec("ROLLBACK")?
-    // Depuis l'écriture de `transaction` en Vern, l'imbrication par lambda est refusée à
-    // l'exécution (et non plus à la compilation) : la transaction externe est annulée.
+    // Nesting through a lambda is refused at run time (not at compile time), now that
+    // `transaction` is written in Vern: the outer transaction is rolled back.
     val r = db.transaction({ tx ->
         db.transaction({ tx2 -> Ok(()) })?
         Ok(())
     })
-    testing.assertStartsWith(r.error(), "transaction imbriquée")
+    testing.assertStartsWith(r.error(), "nested transactions")
     db.transaction({ tx -> Ok(()) })?
 }
 
@@ -283,9 +279,9 @@ fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
         tx.exec("INSERT INTO p23 VALUES (1)")?
         tx.exec("INSERT INTO p23 VALUES (1)")
     })
-    testing.assertErr(r, "contrainte différée : échec au COMMIT")
+    testing.assertErr(r, "deferred constraint: failure at COMMIT")
     db.transaction({ tx -> tx.exec("INSERT INTO p23 VALUES (2)") })?
-    testing.assertEquals(scalar(db, "SELECT count(*) FROM p23")?, "1", "connexion réutilisable")
+    testing.assertEquals(scalar(db, "SELECT count(*) FROM p23")?, "1", "connection reusable")
 }
 
 @test fun transactionHelpersAndCaptures(): Result<Unit, String> {
@@ -302,18 +298,18 @@ fun helper(tx: pg.Transaction, n: Int): Result<Unit, String> {
         helper(tx, 2)?
         counter += 1
         val l = tx.query("SELECT id FROM t23 WHERE id >= $1 ORDER BY id", listOf<String?>("1"))?
-        seen = "${name} : ${l.size()} lignes"
+        seen = "${name}: ${l.size()} rows"
         Ok(())
     })?
-    testing.assertEquals(seen, "lot23 : 2 lignes")
+    testing.assertEquals(seen, "lot23: 2 rows")
     val r = db.transaction({ tx ->
         helper(tx, 3)?
         if (counter > 0) {
-            return Err("explicite")
+            return Err("explicit")
         }
         Ok(())
     })
-    testing.assertEquals(r.error(), "explicite")
+    testing.assertEquals(r.error(), "explicit")
     val ignored = db.transaction({ tx -> Ok(()) })
     testing.assertEquals("${counter} ${scalar(db, "SELECT count(*) FROM t23")?}", "1 2")
 }

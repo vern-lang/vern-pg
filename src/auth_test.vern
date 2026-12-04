@@ -1,11 +1,11 @@
-// Tests d'auth sans serveur : mot de passe md5 (référence calculée par
-// Python hashlib), champs et nonce SCRAM.
+// auth tests, no server: md5 password (reference computed with Python hashlib),
+// SCRAM fields and nonce.
 import testing
 import bytes
 import auth
 
 @test @unsafe fun md5Password() {
-    // md5(md5("pass" + "kern") + sel 01 02 03 04), le sel suivant le code 5 de la trame 'R'
+    // md5(md5("pass" + "kern") + salt 01 02 03 04), the salt following the code 5 of the 'R' frame
     var body = bytes.builder()
     body.appendBE32(5)
     body.appendBytes(Bytes.fromHex("01020304").unwrap())
@@ -25,6 +25,6 @@ import auth
     testing.assertEquals(auth.scramField("r=abc,s=sa=lt", "s") ?: "?", "sa=lt")
     testing.assertNull(auth.scramField("r=abc", "v"))
     val nonce = auth.scramNonce()
-    testing.assertEquals(nonce.size(), 32, "base64 de 24 octets")
-    testing.assertNotEquals(nonce, auth.scramNonce(), "nonce aléatoire")
+    testing.assertEquals(nonce.size(), 32, "base64 of 24 bytes")
+    testing.assertNotEquals(nonce, auth.scramNonce(), "random nonce")
 }

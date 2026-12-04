@@ -1,8 +1,6 @@
-// Tests de session sans vrai serveur : politique `sslmode`, connexion refusée,
-// et robustesse face à un FAUX serveur PostgreSQL (boucle locale, port libre) qui envoie
-// des trames tronquées ou corrompues. Chaque scénario doit rendre un `Err` propre (pas
-// de panique ni d'accès hors trame sous ASan) ; après une erreur bien formée du serveur,
-// la connexion reste utilisable.
+// session tests, no real server: sslmode policy, refused connections, and a FAKE server
+// (local loop) sending truncated or corrupt frames. Each scenario must return a clean Err
+// (no panic, no out-of-frame access under ASan).
 import testing
 import net
 import net.socket
@@ -18,7 +16,7 @@ import session
     testing.assertTrue(p.probe && !p.required && !p.verify)
     val r = session.policyOf("require", "")
     testing.assertTrue(r.required && !r.verify)
-    testing.assertTrue(session.policyOf("require", "ca.pem").verify, "require + sslrootcert : chaîne vérifiée")
+    testing.assertTrue(session.policyOf("require", "ca.pem").verify, "require + sslrootcert: chain verified")
     val ca = session.policyOf("verify-ca", "")
     testing.assertTrue(ca.verify && !ca.verifyHost)
     val full = session.policyOf("verify-full", "")
@@ -26,20 +24,18 @@ import session
 }
 
 @test fun connectionRefused() {
-    // Port 1 de la boucle locale : rien n'y écoute.
+    // Port 1 on the loopback: nothing listens there.
     val r = pg.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2")
     testing.assertErr(r)
     val e = r.error()
     testing.assertContains(e, "127.0.0.1")
     testing.assertContains(e, "refused")
-    testing.assertContains(pg.connect("ceci n'est pas une conninfo").error(), "conninfo invalide")
+    testing.assertContains(pg.connect("ceci n'est pas une conninfo").error(), "invalid conninfo")
     testing.assertContains(pg.connect("host=/vern-pg-absent port=5432 user=kern").error(), "/vern-pg-absent/.s.PGSQL.5432")
 }
 
-// --- Faux serveur ---
-//
-// Trames écrites dans des `bytes.ByteBuilder` (libérés en fin de portée), lectures du
-// socket dans un constructeur agrandi par `resize`.
+// Fake server. Frames are written into bytes.ByteBuilder values (freed at the end of
+// their scope), and reads go through a buffer grown with `resize`.
 
 @unsafe
 fun readExact(st: Address, n: Long): Bool {
@@ -59,7 +55,7 @@ fun readExact(st: Address, n: Long): Bool {
     return ok
 }
 
-// Lit une trame du client (en-tête de 5 octets, corps ignoré) ; -1 si le client est parti.
+// Reads one client frame (5-byte header, body ignored); -1 if the client is gone.
 @unsafe
 fun clientTag(st: Address): Int {
     var hdr = bytes.builder()
@@ -83,13 +79,13 @@ fun clientTag(st: Address): Int {
     return tag
 }
 
-// Envoie tels quels les octets de [b].
+// Sends the bytes of [b] as they are.
 @unsafe
 fun raw(st: Address, b: bytes.ByteBuilder): Unit {
     val r = socket.plainSend(st, b.rawData(), b.size() as Long)
 }
 
-// Trame [tag] de corps [body] ; [claimed] : longueur annoncée (-1 = la vraie).
+// Frame [tag] with body [body]; [claimed]: announced length (-1 = the real one).
 @unsafe
 fun frame(st: Address, tag: Int, body: bytes.ByteBuilder, claimed: Int): Unit {
     var f = bytes.builder(body.size() + 5)
@@ -106,7 +102,7 @@ fun ready(st: Address): Unit {
     frame(st, 90, b, -1)
 }
 
-// Sondage SSL -> 'N', StartupMessage lu, AuthenticationOk, ReadyForQuery.
+// SSL probe -> 'N', StartupMessage read, AuthenticationOk, ReadyForQuery.
 @unsafe
 fun fakeStartup(st: Address): Bool {
     if (!readExact(st, 8L)) {
@@ -128,7 +124,7 @@ fun fakeStartup(st: Address): Bool {
     return true
 }
 
-// Une colonne "n" puis une ligne "1", CommandComplete, ReadyForQuery.
+// One column "n", then one row "1", CommandComplete, ReadyForQuery.
 @unsafe
 fun goodAnswer(st: Address): Unit {
     var b = bytes.builder()
@@ -147,19 +143,19 @@ fun goodAnswer(st: Address): Unit {
     ready(st)
 }
 
-// Réponse du scénario [s] à la première requête.
+// Reply of scenario [s] to the first query.
 @unsafe
 fun misbehave(st: Address, s: Int): Unit {
     var b = bytes.builder()
     if (s == 1) {
-        // longueur absurde
+        // absurd length
         frame(st, 84, b, 2147483647)
     } else if (s == 2) {
-        // ErrorResponse bien formée puis 'Z' ; la 2e requête est servie normalement
+        // well-formed ErrorResponse, then 'Z'; the 2nd query is served normally
         b.append(67u8)
         wire.appendCStr(b, "57P01")
         b.append(77u8)
-        wire.appendCStr(b, "faux serveur : requête refusée")
+        wire.appendCStr(b, "fake server: request refused")
         b.append(0u8)
         frame(st, 69, b, -1)
         ready(st)
@@ -167,28 +163,28 @@ fun misbehave(st: Address, s: Int): Unit {
             goodAnswer(st)
         }
     } else if (s == 3) {
-        // type inconnu, puis fermeture
+        // unknown type, then close
         b.append(255u8)
         frame(st, 1, b, -1)
     } else if (s == 4) {
-        // DataRow : cellule annoncée de 100 octets dans un corps de 10
+        // DataRow: cell announced as 100 bytes in a 10-byte body
         b.appendBE16(1)
         b.appendBE32(100)
         b.appendBE32(0)
         frame(st, 68, b, -1)
         ready(st)
     } else if (s == 5) {
-        // RowDescription : nom de colonne sans zéro final
+        // RowDescription: column name without final zero
         b.appendBE16(1)
         b.append(120u8)
         b.append(121u8)
         frame(st, 84, b, -1)
         ready(st)
     } else if (s == 6) {
-        // longueur négative
+        // negative length
         frame(st, 90, b, 2)
     }
-    // s == 0 : rien, fermeture en plein échange
+    // s == 0: nothing, close in the middle of the exchange
 }
 
 @unsafe
@@ -210,13 +206,13 @@ fun scenario(port: Int, s: Int): String {
     val db = pg.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").unwrap()
     val r = db.query("SELECT 1")
     if (r.isOk()) {
-        testing.fail("scénario ${s} : Err attendu")
+        testing.fail("scenario ${s}: Err expected")
     }
     val msg = r.error()
     if (s == 2) {
-        testing.assertContains(msg, "faux serveur : requête refusée (code 57P01)")
+        testing.assertContains(msg, "fake server: request refused (code 57P01)")
         val again = db.query("SELECT 1").unwrap()
-        testing.assertEquals(again.size(), 1, "connexion réutilisable après l'erreur")
+        testing.assertEquals(again.size(), 1, "connection reusable after the error")
         testing.assertEquals(again.get(0).get(0), "1")
         testing.assertEquals(again.get(0).name(0), "n")
     }
@@ -228,12 +224,12 @@ fun scenario(port: Int, s: Int): String {
     val port = l.port()
     val count = 7
     val server = spawn { fakeServer(own l, count) }
-    testing.assertContains(scenario(port, 0), "connexion fermée par le serveur")
-    testing.assertContains(scenario(port, 1), "longueur 2147483647")
+    testing.assertContains(scenario(port, 0), "connection closed by the server")
+    testing.assertContains(scenario(port, 1), "length 2147483647")
     scenario(port, 2)
-    testing.assertContains(scenario(port, 3), "connexion fermée par le serveur", "type inconnu ignoré")
-    testing.assertContains(scenario(port, 4), "DataRow invalide")
-    testing.assertContains(scenario(port, 5), "sans zéro final")
-    testing.assertContains(scenario(port, 6), "longueur 2")
+    testing.assertContains(scenario(port, 3), "connection closed by the server", "unknown type ignored")
+    testing.assertContains(scenario(port, 4), "invalid DataRow")
+    testing.assertContains(scenario(port, 5), "without final zero")
+    testing.assertContains(scenario(port, 6), "length 2")
     server.await()
 }

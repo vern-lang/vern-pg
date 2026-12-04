@@ -1,6 +1,6 @@
-// Tests de notify contre un vrai serveur (VERN_PG_URL ; sans elle : rien à
-// vérifier) : LISTEN sur une connexion, NOTIFY depuis une autre ou depuis la même
-// (notification reçue pendant la requête, mise en file), délai d'attente.
+// notify tests against a real server (VERN_PG_URL; without it nothing is checked):
+// LISTEN on one connection, NOTIFY from another or from the same one (notification received
+// during the query and queued), read timeout.
 import testing
 import vern_pg as pg
 
@@ -35,7 +35,7 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     }
     val db = pg.connect(url())?
     db.listen("soi")?
-    // La notification arrive dans la réponse du NOTIFY lui-même : elle est mise en file.
+    // The notification arrives in the reply to the NOTIFY itself: it is queued.
     db.exec("NOTIFY soi, 'un'")?
     db.exec("NOTIFY soi, 'deux'")?
     val n3 = db.waitNotification()?
@@ -56,5 +56,5 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertContains(r.error(), "délai")
     db.setReadTimeout(null)?
     val t = db.read("SELECT 3")?
-    testing.assertEquals(t.get(0, 0), "3", "connexion utilisable après le délai")
+    testing.assertEquals(t.get(0, 0), "3", "connection usable after the timeout")
 }

@@ -1,10 +1,6 @@
-// auth (vern-pg) : démarrage de session du pilote vern-pg (StartupMessage) et
-// authentifications du protocole v3 : `trust`, `password` (en clair), `md5` et
-// `scram-sha-256` complet (RFC 5802/7677, signature du serveur vérifiée), avec ou sans
-// TLS. La cryptographie vient de la bibliothèque standard (`crypto`, `crypto.rand`,
-// `encoding.base64`). GSS et SSPI sont refusés.
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// auth: StartupMessage and protocol v3 authentication (trust, password, md5, and full
+// SCRAM-SHA-256 with server signature check; GSS and SSPI are refused).
+// Internal module: its API may change, use vern_pg instead.
 
 import net.socket
 import crypto
@@ -13,17 +9,17 @@ import encoding.base64
 import bytes
 import wire
 
-// PBKDF2-HMAC-SHA-256 d'OpenSSL (libcrypto, déjà liée pour TLS) : instructions SHA-NI.
+// OpenSSL's PBKDF2-HMAC-SHA-256 (libcrypto, already linked for TLS, uses the SHA-NI instructions).
 @extern(lib = "crypto")
 fun EVP_sha256(): Address
 
 @extern(lib = "crypto")
 fun PKCS5_PBKDF2_HMAC(pass: Address, passLen: Int, salt: Address, saltLen: Int, iter: Int, digest: Address, keyLen: Int, out: Address): Int
 
-// Initialisation paresseuse d'OpenSSL (FIPS, fournisseurs, lecture d'openssl.cnf :
-// ~1,3 ms au premier appel) déclenchée par une dérivation factice d'un tour, pendant que
-// le serveur démarre son processus après le StartupMessage : le calcul SCRAM qui suit ne
-// la paie plus. Même chemin que la vraie dérivation (recherche de SHA-256 comprise).
+// OpenSSL initializes lazily (FIPS, providers, reading openssl.cnf: about 1.3 ms on the
+// first call). A dummy one-round derivation triggers it now, while the server starts its
+// process after the StartupMessage, so the SCRAM computation that follows does not pay
+// for it. Same code path as the real derivation (SHA-256 lookup included).
 @unsafe
 fun warmPbkdf2(): Unit {
     var out = bytes.builder(32)
@@ -32,9 +28,7 @@ fun warmPbkdf2(): Unit {
     val r = PKCS5_PBKDF2_HMAC(x.rawData(), 1, x.rawData(), 1, 1, EVP_sha256(), 32, out.rawDataMut())
 }
 
-// --- Messages du client ---
-
-// Réponse SASL ('p') : corps brut, sans zéro final.
+// SASLResponse ('p'): raw body, no trailing zero.
 @unsafe
 fun sendSaslResponse(c: Address, text: String): Result<Unit, String> {
     var b = bytes.builder(text.size() + 5)
@@ -44,7 +38,7 @@ fun sendSaslResponse(c: Address, text: String): Result<Unit, String> {
     return wire.send(c, b)
 }
 
-// PasswordMessage ('p') : texte terminé par zéro.
+// PasswordMessage ('p'): zero-terminated text.
 @unsafe
 fun sendPassword(c: Address, text: String): Result<Unit, String> {
     var b = bytes.builder(text.size() + 6)
@@ -54,8 +48,8 @@ fun sendPassword(c: Address, text: String): Result<Unit, String> {
     return wire.send(c, b)
 }
 
-// StartupMessage (protocole 3.0 = 196608), sans octet de type : longueur, version,
-// paires clé/valeur ([params] : clé, valeur, clé, valeur...), puis le zéro final.
+// StartupMessage (protocol 3.0 = 196608), without a type byte: length, version,
+// key/value pairs ([params]: key, value, key, value...), then the final zero.
 @unsafe
 fun sendStartup(c: Address, params: List<String>): Result<Unit, String> {
     var size = 16
@@ -63,7 +57,7 @@ fun sendStartup(c: Address, params: List<String>): Result<Unit, String> {
         size += p.size() + 1
     }
     var b = bytes.builder(size)
-    b.appendBE32(0)          // longueur, remplie à la fin (elle se compte elle-même)
+    b.appendBE32(0)          // length, set at the end (it counts itself)
     b.appendBE32(196608)
     for (p in params) {
         wire.appendCStr(b, p)
@@ -73,9 +67,7 @@ fun sendStartup(c: Address, params: List<String>): Result<Unit, String> {
     return wire.send(c, b)
 }
 
-// --- md5 ---
-
-// MD5 de la concaténation p || q, en 32 chiffres hexadécimaux minuscules.
+// MD5 of p || q, as 32 lowercase hex digits.
 @unsafe
 pub fun md5Hex2(p: Address, n: Long, q: Address, m: Long): String {
     var b = bytes.builder((n + m) as Int)
@@ -84,8 +76,8 @@ pub fun md5Hex2(p: Address, n: Long, q: Address, m: Long): String {
     return crypto.md5(b.take()).hex()
 }
 
-// Mot de passe md5 : "md5" + md5(md5(mot de passe + utilisateur) + sel), le sel étant
-// les 4 octets qui suivent le code dans [body] (trame 'R' de code 5).
+// md5 password: "md5" + md5(md5(password + user) + salt), the salt being the 4 bytes
+// after the code in [body] ('R' frame with code 5).
 @unsafe
 pub fun md5Password(password: String, user: String, body: Address): String {
     val inner = md5Hex2(password.rawData(), password.size() as Long, user.rawData(), user.size() as Long)
@@ -93,12 +85,10 @@ pub fun md5Password(password: String, user: String, body: Address): String {
     return "md5${outer}"
 }
 
-// --- SCRAM-SHA-256 ---
-
-// Nonce du client : 24 octets aléatoires du noyau, en base64.
+// Client nonce: 24 random bytes from the kernel, base64-encoded.
 pub fun scramNonce(): String = base64.encode(rand.bytes(24))
 
-// Champ SCRAM : valeur après `key=` jusqu'à la virgule suivante (ou la fin).
+// SCRAM field: the value after `key=`, up to the next comma (or the end).
 pub fun scramField(msg: String, key: String): String? {
     for (part in msg.split(",")) {
         if (part.startsWith("${key}=")) {
@@ -109,9 +99,9 @@ pub fun scramField(msg: String, key: String): String? {
     return absent
 }
 
-// État entre les trames 'R' de codes 10, 11 et 12 : nonce du client,
-// client-first-message-bare, puis AuthMessage et mot de passe salé (32 octets ; vide
-// avant le défi du serveur).
+// State kept between the 'R' frames with codes 10, 11 and 12: the client nonce,
+// client-first-message-bare, then the AuthMessage and the salted password (32 bytes;
+// empty before the server challenge).
 pub struct Scram {
     pub val nonce: String
     pub val bare: String
@@ -119,8 +109,8 @@ pub struct Scram {
     val salted: Bytes
 }
 
-// Étape 1 (code 10) : le serveur propose ses mécanismes ; seul SCRAM-SHA-256 est
-// accepté (pas de liaison de canal : en-tête gs2 "n,,"). Envoie SASLInitialResponse.
+// Step 1 (code 10): the server lists its mechanisms; only SCRAM-SHA-256 is accepted
+// (no channel binding: gs2 header "n,,"). Sends SASLInitialResponse.
 @unsafe
 fun scramStart(c: Address, body: Address, len: Long): Result<Scram, String> {
     var cur = 0L
@@ -133,7 +123,7 @@ fun scramStart(c: Address, body: Address, len: Long): Result<Scram, String> {
         }
     }
     if (!found) {
-        return Err("le serveur ne propose pas SCRAM-SHA-256 (seul mécanisme SASL pris en charge)")
+        return Err("the server does not offer SCRAM-SHA-256 (the only supported SASL mechanism)")
     }
     val nonce = scramNonce()
     val bare = "n=,r=${nonce}"
@@ -148,40 +138,40 @@ fun scramStart(c: Address, body: Address, len: Long): Result<Scram, String> {
     return Ok(Scram { nonce = nonce, bare = bare, message = "", salted = Bytes.fromText("") })
 }
 
-// Étape 2 (code 11) : le serveur envoie r=, s=, i=. Calcule la preuve du client et
-// l'envoie ; rend l'état pour vérifier la signature du serveur.
+// Step 2 (code 11): the server sends r=, s=, i=. Computes and sends the client proof;
+// returns the state needed to verify the server signature.
 @unsafe
 fun scramContinue(c: Address, password: String, body: Address, len: Long, state: Scram): Result<Scram, String> {
-    val first = socket.textAt(body, len).mapErr({ e -> "SCRAM : message du serveur illisible" })?
+    val first = socket.textAt(body, len).mapErr({ e -> "SCRAM: unreadable server message" })?
     val serverNonce = scramField(first, "r") ?: ""
     val saltText = scramField(first, "s") ?: ""
     val iters = (scramField(first, "i") ?: "").toInt().unwrapOr(0)
     if (!serverNonce.startsWith(state.nonce) || serverNonce.size() <= state.nonce.size()) {
-        return Err("SCRAM : le nonce du serveur ne prolonge pas celui du client")
+        return Err("SCRAM: the server nonce does not extend the client nonce")
     }
     if (iters < 1) {
-        return Err("SCRAM : nombre d'itérations invalide")
+        return Err("SCRAM: invalid iteration count")
     }
     val decoded = base64.decode(saltText)
     if (decoded.isErr()) {
-        return Err("SCRAM : sel du serveur illisible")
+        return Err("SCRAM: unreadable server salt")
     }
     val salt = decoded.unwrap()
     if (salt.size() == 0) {
-        return Err("SCRAM : sel du serveur vide")
+        return Err("SCRAM: empty server salt")
     }
-    // Clés dérivées (RFC 5802) : salted = PBKDF2(mot de passe, sel, i) ;
-    // clientKey = HMAC(salted, "Client Key") ; storedKey = SHA-256(clientKey).
+    // Derived keys (RFC 5802): salted = PBKDF2(password, salt, i);
+    // clientKey = HMAC(salted, "Client Key"); storedKey = SHA-256(clientKey).
     var out = bytes.builder(32)
     out.resize(32)
     val ok = PKCS5_PBKDF2_HMAC(password.rawData(), password.size(), salt.rawData(), salt.size(), iters, EVP_sha256(), 32, out.rawDataMut())
     if (ok != 1) {
-        return Err("SCRAM : échec de PBKDF2 (OpenSSL)")
+        return Err("SCRAM: PBKDF2 failed (OpenSSL)")
     }
     val salted = out.take()
     val clientKey = crypto.hmacSha256(salted, Bytes.fromText("Client Key"))
     val storedKey = crypto.sha256(clientKey)
-    // AuthMessage = client-first-bare "," server-first "," client-final-sans-preuve
+    // AuthMessage = client-first-bare "," server-first "," client-final-without-proof
     val withoutProof = "c=biws,r=${serverNonce}"
     val message = "${state.bare},${first},${withoutProof}"
     val signature = crypto.hmacSha256(storedKey, Bytes.fromText(message))
@@ -196,37 +186,35 @@ fun scramContinue(c: Address, password: String, body: Address, len: Long, state:
     return Ok(Scram { nonce = state.nonce, bare = state.bare, message = message, salted = salted })
 }
 
-// Étape 3 (code 12) : le serveur envoie v=signature ; on la vérifie (un serveur qui ne
-// connaît pas le mot de passe ne peut pas la produire).
+// Step 3 (code 12): the server sends v=signature, which we check (a server that does not
+// know the password cannot produce it).
 @unsafe
 fun scramFinal(body: Address, len: Long, state: Scram): Result<Unit, String> {
     if (state.salted.size() == 0) {
-        return Err("SCRAM : signature reçue avant le défi du serveur")
+        return Err("SCRAM: signature received before the server challenge")
     }
-    val last = socket.textAt(body, len).mapErr({ e -> "SCRAM : message du serveur illisible" })?
+    val last = socket.textAt(body, len).mapErr({ e -> "SCRAM: unreadable server message" })?
     val expected = scramField(last, "v")
     if (expected == null) {
-        return Err("SCRAM : signature du serveur absente")
+        return Err("SCRAM: server signature missing")
     }
     // ServerSignature = HMAC(HMAC(salted, "Server Key"), AuthMessage)
     val serverKey = crypto.hmacSha256(state.salted, Bytes.fromText("Server Key"))
     val computed = base64.encode(crypto.hmacSha256(serverKey, Bytes.fromText(state.message)))
-    // Comparaison en temps constant : jamais `!=` sur un code d'authentification.
+    // Constant-time comparison: never `!=` on an authentication code.
     if (!crypto.constantTimeEquals(Bytes.fromText(computed), Bytes.fromText(expected))) {
-        return Err("SCRAM : signature du serveur invalide (serveur usurpé ?)")
+        return Err("SCRAM: invalid server signature (server impersonated?)")
     }
 }
 
-// --- Démarrage complet ---
-
-// StartupMessage ([params] : paires clé/valeur, dont `user` et `database`), puis la
-// boucle d'authentification jusqu'au ReadyForQuery. Un mot de passe demandé sans être
-// fourni est une erreur claire.
+// StartupMessage ([params]: key/value pairs, including `user` and `database`), then the
+// authentication loop until ReadyForQuery. A password request without a password is a
+// clear error.
 @unsafe
 pub fun handshake(c: Address, params: List<String>, user: String, password: String?): Result<Unit, String> {
     sendStartup(c, params)?
     if (password != null) {
-        warmPbkdf2()  // pendant l'attente du serveur (SCRAM probable)
+        warmPbkdf2()  // while waiting for the server (SCRAM is likely)
     }
     var state = Scram { nonce = "", bare = "", message = "", salted = Bytes.fromText("") }
     var done = false
@@ -234,22 +222,22 @@ pub fun handshake(c: Address, params: List<String>, user: String, password: Stri
         val m = wire.readFrame(c)?
         val tag = m.tag
         if (tag == 82) {
-            // 'R' Authentication
+            // 'R': Authentication
             if (m.len < 4L) {
-                return Err("trame d'authentification invalide du serveur")
+                return Err("invalid authentication frame from the server")
             }
             val code = wire.readBE32(m.raw(), 0L) as Int
             if (code == 0) {
-                // AuthenticationOk : suivent ParameterStatus, BackendKeyData, ReadyForQuery
+                // AuthenticationOk: ParameterStatus, BackendKeyData and ReadyForQuery follow
             } else if (code == 3 || code == 5 || code == 10) {
                 if (password == null) {
-                    return Err("le serveur demande un mot de passe pour l'utilisateur « ${user} » : ajoute `password=...` à la conninfo, ou PGPASSWORD, ou ~/.pgpass")
+                    return Err("the server requires a password for user '${user}': add `password=...` to the conninfo, or PGPASSWORD, or ~/.pgpass")
                 }
                 if (code == 3) {
                     sendPassword(c, password)?
                 } else if (code == 5) {
                     if (m.len < 8L) {
-                        return Err("trame d'authentification md5 invalide du serveur")
+                        return Err("invalid md5 authentication frame from the server")
                     }
                     sendPassword(c, md5Password(password, user, m.raw()))?
                 } else {
@@ -260,15 +248,15 @@ pub fun handshake(c: Address, params: List<String>, user: String, password: Stri
             } else if (code == 12) {
                 scramFinal(Memory.offset(m.raw(), 4L), m.len - 4L, state)?
             } else {
-                return Err("méthode d'authentification non prise en charge (code ${code} : GSS, SSPI ou Kerberos)")
+                return Err("unsupported authentication method (code ${code}: GSS, SSPI or Kerberos)")
             }
         } else if (tag == 69) {
             return Err(wire.parseError(m.raw(), m.len)?)
         } else if (tag == 118) {
-            return Err("le serveur exige un protocole plus récent que 3.0 (non pris en charge)")
+            return Err("the server requires a protocol newer than 3.0 (not supported)")
         } else if (tag == 90) {
             done = true
         }
-        // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse : ignorés
+        // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse: ignored
     }
 }

@@ -1,14 +1,6 @@
-// session (vern-pg) : ouverture d'une session PostgreSQL, comme libpq.
-//
-// - Canal : socket Unix si l'hôte est un dossier (`<dossier>/.s.PGSQL.<port>`), sinon
-//   TCP (`connect_timeout` borne l'établissement).
-// - TLS (TCP seulement) : sondage SSLRequest en octets bruts (8 octets envoyés, 1 octet
-//   lu, rien de plus : un octet injecté avant la poignée de main ne peut pas se glisser
-//   dans le flux chiffré, cf. CVE-2021-23222), puis `net.tls` sur le même descripteur si
-//   le serveur répond 'S'. La politique vient de `sslmode` (voir `policyOf`).
-// - Démarrage et authentification (`auth`) jusqu'au premier ReadyForQuery.
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// session: opens a PostgreSQL session like libpq: Unix socket or TCP channel, TLS
+// policy from sslmode, then startup and authentication up to the first ReadyForQuery.
+// Internal module: its API may change, use vern_pg instead.
 
 import net
 import net.socket
@@ -18,18 +10,18 @@ import wire
 import auth
 import conninfo
 
-// Politique TLS d'une connexion TCP.
+// TLS policy of a TCP connection.
 pub struct Policy {
-    pub val probe: Bool        // envoyer SSLRequest (false : disable)
-    pub val required: Bool     // refus du serveur ('N') = erreur (require et plus)
-    pub val verify: Bool       // chaîne de certificats vérifiée
-    pub val verifyHost: Bool   // nom d'hôte vérifié dans le certificat
+    pub val probe: Bool        // send SSLRequest (false: disable)
+    pub val required: Bool     // a server refusal ('N') is an error (require and stricter)
+    pub val verify: Bool       // certificate chain verified
+    pub val verifyHost: Bool   // host name verified against the certificate
 }
 
-// Politique de libpq pour [sslmode] : `allow`/`prefer` chiffrent si le serveur l'accepte,
-// sans vérifier ; `require` exige le chiffrement (et vérifie la chaîne si `sslrootcert`
-// est donné, comme libpq) ; `verify-ca` vérifie la chaîne ; `verify-full` la chaîne et
-// le nom. `allow` est traité comme `prefer` (libpq essaie d'abord en clair).
+// libpq policy for [sslmode]: `allow`/`prefer` use TLS if the server accepts it, without
+// verifying. `require` demands TLS (and verifies the chain if `sslrootcert` is given, as
+// libpq does). `verify-ca` verifies the chain, `verify-full` the chain and the host name.
+// `allow` is treated as `prefer` (libpq tries plaintext first).
 pub fun policyOf(sslmode: String, rootcert: String): Policy {
     if (sslmode == "disable") {
         return Policy { probe = false, required = false, verify = false, verifyHost = false }
@@ -46,8 +38,7 @@ pub fun policyOf(sslmode: String, rootcert: String): Policy {
     return Policy { probe = true, required = false, verify = false, verifyHost = false }
 }
 
-// Ouvre le canal et authentifie : rend le bloc de connexion (`wire`), à fermer
-// par `wire.close`.
+// Opens the channel and authenticates. Returns the wire block, to free with `wire.close`.
 @unsafe
 pub fun open(p: conninfo.Params, policy: Policy): Result<Address, String> {
     val c = channel(p, policy)?
@@ -69,7 +60,7 @@ pub fun open(p: conninfo.Params, policy: Policy): Result<Address, String> {
     val h = auth.handshake(c, params, p.user, p.password)
     if (h.isErr()) {
         wire.close(c)
-        return Err("connexion au serveur ${where(p)} : ${h.error()}")
+        return Err("connection to server ${where(p)}: ${h.error()}")
     }
     return Ok(c)
 }
@@ -81,11 +72,11 @@ fun where(p: conninfo.Params): String {
     return "${p.host}:${p.port}"
 }
 
-// Canal clair ou chiffré, avant le démarrage du protocole.
+// Plain or TLS channel, before the protocol starts.
 @unsafe
 fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
     if (p.host.startsWith("/")) {
-        // socket Unix : jamais de TLS, comme libpq
+        // Unix socket: never TLS, as in libpq
         val s = net.connectUnix("${p.host}/.s.PGSQL.${p.port}").mapErr({ e -> e.message })?
         return Ok(wire.newConn(net.intoRaw(own s), false))
     }
@@ -95,9 +86,9 @@ fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
         net.connect(p.host, p.port)
     }
     val tcp = opened.mapErr({ e -> e.message })?
-    // TCP_NODELAY, comme libpq : sans lui, Nagle retient un petit envoi qui suit un autre
-    // non encore acquitté (fin de la poignée de main TLS puis StartupMessage, requêtes
-    // en plusieurs trames) jusqu'à l'ACK retardé du serveur, ≈ 40 ms.
+    // TCP_NODELAY, as in libpq. Without it, Nagle holds a small write sent after an
+    // unacknowledged one (end of the TLS handshake then StartupMessage, multi-frame
+    // queries) until the server's delayed ACK, about 40 ms.
     val nd = tcp.setNoDelay(true)
     if (nd.isErr()) {
         val closed = net.close(own tcp)
@@ -110,22 +101,24 @@ fun channel(p: conninfo.Params, policy: Policy): Result<Address, String> {
     val answer = sslProbe(st)
     if (answer.isErr()) {
         val closed = socket.stateClose(st)
-        return Err("connexion au serveur ${where(p)} : ${answer.error()}")
+        return Err("connection to server ${where(p)}: ${answer.error()}")
     }
     if (answer.unwrap() == 78) {
-        // 'N' : le serveur refuse TLS
+        // 'N': the server refuses TLS
         if (policy.required) {
             val closed = socket.stateClose(st)
-            return Err("connexion au serveur ${where(p)} : le serveur n'accepte pas TLS (sslmode=${p.sslmode})")
+            return Err("connection to server ${where(p)}: server does not accept TLS (sslmode=${p.sslmode})")
         }
         return Ok(wire.newConn(st, false))
     }
     val options = tls.TlsOptions { caFile = p.sslrootcert, certFile = p.sslcert, keyFile = p.sslkey, verify = policy.verify, verifyHost = policy.verifyHost }
-    val t = tls.connectWith(own net.fromRaw(st), p.host, options).mapErr({ e -> "connexion au serveur ${where(p)} : ${e.message}" })?
+    val t = tls.connectWith(own net.fromRaw(st), p.host, options).mapErr({ e -> "connection to server ${where(p)}: ${e.message}" })?
     return Ok(wire.newConn(tls.intoRaw(own t), true))
 }
 
-// SSLRequest (80877103 = 0x04D2162F) : rend 'S' (83) ou 'N' (78).
+// Exactly one reply byte is read, nothing more: a byte injected before the TLS handshake
+// cannot slip into the encrypted stream (CVE-2021-23222).
+// SSLRequest (80877103 = 0x04D2162F). Returns 'S' (83) or 'N' (78).
 @unsafe
 fun sslProbe(st: Address): Result<Int, String> {
     var b = bytes.builder(8)
@@ -135,17 +128,17 @@ fun sslProbe(st: Address): Result<Int, String> {
     if (s.isErr()) {
         return Err(s.error().message)
     }
-    b.resize(1)                     // réponse : un seul octet, lu à la place du premier
+    b.resize(1)                     // the reply is a single byte, read back into the buffer
     val r = socket.plainRecv(st, b.rawDataMut(), 1L)
     val c = b.byteAt(0) as Int
     if (r.isErr()) {
         return Err(r.error().message)
     }
     if (r.unwrap() == 0L) {
-        return Err("connexion fermée par le serveur pendant le sondage SSL")
+        return Err("connection closed by the server during the SSL probe")
     }
     if (c == 83 || c == 78) {
         return Ok(c)
     }
-    return Err("réponse inattendue au sondage SSL (${c}) : ce n'est pas un serveur PostgreSQL ?")
+    return Err("unexpected reply to the SSL probe (${c}): not a PostgreSQL server?")
 }

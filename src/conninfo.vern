@@ -1,27 +1,12 @@
-// conninfo (vern-pg) : analyse d'une chaîne de connexion PostgreSQL, compatible avec libpq.
-//
-// - Forme `clé=valeur` séparée par des espaces ; une valeur peut être entre apostrophes
-//   ('mot de passe'), `\'` et `\\` y échappent. Forme URI :
-//   `postgresql://[user[:password]@][host][:port][/dbname][?clé=valeur&...]`
-//   (aussi `postgres://`), avec décodage des `%XX`.
-// - Clés lues : host (nom, adresse ou dossier de socket Unix commençant par `/`),
-//   hostaddr, port, dbname, user, password, passfile, sslmode, sslrootcert, sslcert,
-//   sslkey, connect_timeout, application_name, options. D'autres clés de libpq sont
-//   admises et sans effet (keepalives, target_session_attrs...) ; une clé inconnue est
-//   une erreur, comme dans libpq.
-// - Valeurs absentes : variables d'environnement de libpq (PGHOST, PGPORT, PGDATABASE,
-//   PGUSER, PGPASSWORD, PGPASSFILE, PGSSLMODE, PGSSLROOTCERT, PGSSLCERT, PGSSLKEY,
-//   PGCONNECT_TIMEOUT, PGAPPNAME), puis défauts : socket Unix de /var/run/postgresql (ou
-//   /tmp), port 5432, utilisateur $USER, base du nom de l'utilisateur, sslmode `prefer`.
-//   Sans mot de passe, `~/.pgpass` (ou `passfile`) est consulté.
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// conninfo: parses a libpq-style connection string (key=value or postgresql:// URI).
+// Missing values come from the PG* environment variables, then from libpq defaults.
+// Internal module: its API may change, use vern_pg instead.
 
 import io.fs
 
-// Paramètres de connexion résolus.
+// Resolved connection parameters.
 pub struct Params {
-    pub val host: String          // nom, adresse, ou dossier de socket Unix (commence par /)
+    pub val host: String          // name, address, or Unix socket directory (starts with /)
     pub val port: Int
     pub val user: String
     pub val database: String
@@ -30,12 +15,12 @@ pub struct Params {
     pub val sslrootcert: String
     pub val sslcert: String
     pub val sslkey: String
-    pub val connectTimeout: Int   // secondes ; 0 = sans limite
+    pub val connectTimeout: Int   // seconds; 0 = no limit
     pub val applicationName: String
     pub val options: String
 }
 
-// Clés de libpq admises sans effet ici.
+// libpq keys accepted but ignored here.
 fun ignoredKey(k: String): Bool =
     k == "fallback_application_name" || k == "keepalives" || k == "keepalives_idle" ||
     k == "keepalives_interval" || k == "keepalives_count" || k == "tcp_user_timeout" ||
@@ -53,7 +38,7 @@ fun knownKey(k: String): Bool =
 
 fun isSpace(c: Int): Bool = c == 32 || c == 9 || c == 10 || c == 13
 
-// Analyse [text] (forme `clé=valeur` ou URI) en table clé -> valeur, sans défauts.
+// Parses [text] (key=value or URI form) into a key -> value map, without defaults.
 pub fun parse(text: String): Result<Map<String, String>, String> {
     if (text.startsWith("postgresql://") || text.startsWith("postgres://")) {
         return parseUri(text)
@@ -77,7 +62,7 @@ pub fun parse(text: String): Result<Map<String, String>, String> {
             i += 1
         }
         if (i >= n || text.byteAt(i) as Int != 61) {
-            return Err("conninfo invalide : « = » manquant après « ${key} » (forme attendue : `host=... dbname=... user=...`)")
+            return Err("invalid conninfo: '=' missing after '${key}' (expected form: `host=... dbname=... user=...`)")
         }
         i += 1
         while (i < n && isSpace(text.byteAt(i) as Int)) {
@@ -85,7 +70,7 @@ pub fun parse(text: String): Result<Map<String, String>, String> {
         }
         var value = ""
         if (i < n && text.byteAt(i) as Int == 39) {
-            // valeur entre apostrophes : \' et \\ échappés
+            // quoted value: \' and \\ are escapes
             i += 1
             var from = i
             var closed = false
@@ -104,7 +89,7 @@ pub fun parse(text: String): Result<Map<String, String>, String> {
                 }
             }
             if (!closed) {
-                return Err("conninfo invalide : apostrophe non fermée dans la valeur de « ${key} »")
+                return Err("invalid conninfo: unclosed quote in the value of '${key}'")
             }
         } else {
             var from = i
@@ -120,14 +105,14 @@ pub fun parse(text: String): Result<Map<String, String>, String> {
             value = value + text.substring(from, i)
         }
         if (!knownKey(key)) {
-            return Err("conninfo invalide : option inconnue « ${key} »")
+            return Err("invalid conninfo: unknown option '${key}'")
         }
         out.put(key, own value)
     }
     return Ok(out)
 }
 
-// Décode les `%XX` d'un morceau d'URI (UTF-8 valide exigé après décodage).
+// Decodes the %XX escapes of a URI part (the result must be valid UTF-8).
 pub fun percentDecode(s: String): Result<String, String> {
     if (!s.contains("%")) {
         return Ok(s)
@@ -138,16 +123,16 @@ pub fun percentDecode(s: String): Result<String, String> {
     while (k < parts.size()) {
         val p = parts.get(k)
         if (p.size() < 2) {
-            return Err("URI de connexion invalide : « %${p} » n'est pas un octet %XX")
+            return Err("invalid connection URI: '%${p}' is not a %XX octet")
         }
         hex = hex + p.substring(0, 2) + Bytes.fromText(p.substring(2, p.size())).hex()
         k += 1
     }
-    val bytes = Bytes.fromHex(hex).mapErr({ e -> "URI de connexion invalide : séquence %XX non hexadécimale dans « ${s} »" })?
-    return bytes.toText().mapErr({ e -> "URI de connexion invalide : « ${s} » n'est pas de l'UTF-8 valide une fois décodé" })
+    val bytes = Bytes.fromHex(hex).mapErr({ e -> "invalid connection URI: non-hexadecimal %XX sequence in '${s}'" })?
+    return bytes.toText().mapErr({ e -> "invalid connection URI: '${s}' is not valid UTF-8 once decoded" })
 }
 
-// Position du premier octet [c] de [s] à partir de [from], ou -1.
+// Index of the first byte [c] in [s] from [from], or -1.
 fun indexOf(s: String, c: Int, from: Int): Int {
     var i = from
     while (i < s.size()) {
@@ -161,8 +146,8 @@ fun indexOf(s: String, c: Int, from: Int): Int {
 
 fun parseUri(text: String): Result<Map<String, String>, String> {
     var out = mutableMapOf<String, String>()
-    var rest = text.substring(indexOf(text, 58, 0) + 3, text.size())   // après "://"
-    val q = indexOf(rest, 63, 0)   // '?'
+    var rest = text.substring(indexOf(text, 58, 0) + 3, text.size())   // after "://"
+    val q = indexOf(rest, 63, 0)
     var query = ""
     if (q >= 0) {
         query = rest.substring(q + 1, rest.size())
@@ -178,7 +163,7 @@ fun parseUri(text: String): Result<Map<String, String>, String> {
         }
         authority = rest.substring(0, slash)
     }
-    val at = indexOf(authority, 64, 0)   // '@'
+    val at = indexOf(authority, 64, 0)
     var hostPort = authority
     if (at >= 0) {
         val userInfo = authority.substring(0, at)
@@ -197,10 +182,10 @@ fun parseUri(text: String): Result<Map<String, String>, String> {
     var host = hostPort
     var port = ""
     if (hostPort.startsWith("[")) {
-        // adresse IPv6 entre crochets
+        // IPv6 address in brackets
         val close = indexOf(hostPort, 93, 0)
         if (close < 0) {
-            return Err("URI de connexion invalide : « ] » manquant après l'adresse IPv6")
+            return Err("invalid connection URI: ']' missing after the IPv6 address")
         }
         host = hostPort.substring(1, close)
         if (close + 1 < hostPort.size() && hostPort.byteAt(close + 1) as Int == 58) {
@@ -224,11 +209,11 @@ fun parseUri(text: String): Result<Map<String, String>, String> {
         for (pair in query.split("&")) {
             val eq = indexOf(pair, 61, 0)
             if (eq < 0) {
-                return Err("URI de connexion invalide : « = » manquant dans le paramètre « ${pair} »")
+                return Err("invalid connection URI: '=' missing in parameter '${pair}'")
             }
             val key = pair.substring(0, eq)
             if (!knownKey(key)) {
-                return Err("URI de connexion invalide : option inconnue « ${key} »")
+                return Err("invalid connection URI: unknown option '${key}'")
             }
             val decoded = percentDecode(pair.substring(eq + 1, pair.size()))?
             out.put(key, own decoded)
@@ -237,7 +222,7 @@ fun parseUri(text: String): Result<Map<String, String>, String> {
     return Ok(out)
 }
 
-// Valeur de [key], sinon de la variable d'environnement [env] (vide = aucune), sinon [def].
+// Value of [key], else of the environment variable [env] (empty = none), else [def].
 fun pick(m: Map<String, String>, key: String, env: String, def: String): String {
     val v = m.getOrDefault(key, "")
     if (!v.isEmpty()) {
@@ -252,7 +237,7 @@ fun pick(m: Map<String, String>, key: String, env: String, def: String): String 
     return def
 }
 
-// Dossier du socket Unix par défaut (Debian/Ubuntu, sinon celui de PostgreSQL d'origine).
+// Default Unix socket directory (Debian/Ubuntu path, else /tmp).
 fun defaultSocketDir(): String {
     if (fs.exists("/var/run/postgresql")) {
         return "/var/run/postgresql"
@@ -260,7 +245,7 @@ fun defaultSocketDir(): String {
     return "/tmp"
 }
 
-// Analyse [text] et complète par l'environnement et les défauts de libpq.
+// Parses [text], then fills the gaps from the environment and libpq defaults.
 pub fun resolve(text: String): Result<Params, String> {
     val m = parse(text)?
     var host = pick(m, "host", "PGHOST", "")
@@ -271,26 +256,26 @@ pub fun resolve(text: String): Result<Params, String> {
         host = defaultSocketDir()
     }
     if (host.contains(",")) {
-        return Err("conninfo : plusieurs hôtes (« ${host} ») ne sont pas pris en charge")
+        return Err("conninfo: several hosts ('${host}') are not supported")
     }
     val portText = pick(m, "port", "PGPORT", "5432")
     val port = portText.toInt().unwrapOr(-1)
     if (port < 1 || port > 65535) {
-        return Err("conninfo invalide : port « ${portText} » hors de 1..65535")
+        return Err("invalid conninfo: port '${portText}' out of range 1..65535")
     }
     val user = pick(m, "user", "PGUSER", getenv("USER").unwrapOr(""))
     if (user.isEmpty()) {
-        return Err("conninfo : utilisateur inconnu (ni `user=...`, ni PGUSER, ni USER)")
+        return Err("conninfo: unknown user (no `user=...`, PGUSER or USER)")
     }
     val database = pick(m, "dbname", "PGDATABASE", user)
     val sslmode = pick(m, "sslmode", "PGSSLMODE", "prefer")
     if (sslmode != "disable" && sslmode != "allow" && sslmode != "prefer" && sslmode != "require" && sslmode != "verify-ca" && sslmode != "verify-full") {
-        return Err("conninfo invalide : sslmode « ${sslmode} » (attendu disable, allow, prefer, require, verify-ca ou verify-full)")
+        return Err("invalid conninfo: sslmode '${sslmode}' (expected disable, allow, prefer, require, verify-ca or verify-full)")
     }
     val timeoutText = pick(m, "connect_timeout", "PGCONNECT_TIMEOUT", "0")
     val timeout = timeoutText.toInt().unwrapOr(-1)
     if (timeout < 0) {
-        return Err("conninfo invalide : connect_timeout « ${timeoutText} » (secondes attendues)")
+        return Err("invalid conninfo: connect_timeout '${timeoutText}' (expected seconds)")
     }
     var password: String? = null
     if (m.containsKey("password")) {
@@ -313,9 +298,9 @@ pub fun resolve(text: String): Result<Params, String> {
     })
 }
 
-// --- ~/.pgpass : lignes `hôte:port:base:utilisateur:mot de passe`, `*` = tout ---
+// ~/.pgpass lines: host:port:database:user:password, where * matches anything.
 
-// Champs d'une ligne de .pgpass (`\:` et `\\` échappés).
+// Fields of a .pgpass line (\: and \\ are escapes).
 pub fun passFields(line: String): List<String> {
     var fields = mutableListOf<String>()
     var cur = ""
@@ -343,8 +328,8 @@ pub fun passFields(line: String): List<String> {
 
 fun fieldMatches(pattern: String, value: String): Bool = pattern == "*" || pattern == value
 
-// Mot de passe de la première ligne qui correspond, ou null (fichier absent compris).
-// Une connexion par socket Unix correspond aussi à l'hôte `localhost`, comme libpq.
+// Password of the first matching line, or null (also when the file is missing).
+// A Unix socket connection also matches host 'localhost', as in libpq.
 pub fun passwordFromFile(file: String, host: String, port: Int, database: String, user: String): String? {
     val none: String? = null
     val text = File.readText(file)

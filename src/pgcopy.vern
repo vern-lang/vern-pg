@@ -1,20 +1,12 @@
-// pgcopy (vern-pg) : protocole COPY de PostgreSQL (CopyOut / CopyIn), au-dessus de
-// `wire` : 'H' CopyOutResponse, 'G' CopyInResponse, 'd' CopyData, 'c' CopyDone,
-// 'f' CopyFail, 'C' CommandComplete, 'E' ErrorResponse, 'Z' ReadyForQuery.
-//
-// - copyTo(c, sql) : « COPY ... TO STDOUT » (protocole simple) ; rend les lignes reçues.
-// - copyFrom(c, sql, data) : « COPY ... FROM STDIN » ; envoie `data` (texte, lignes
-//   séparées par \n) en trames 'd' de 32 Ko au plus, puis CopyDone ; rend l'étiquette
-//   (ex. "COPY 3").
-//
-// Après une erreur, les trames sont lues jusqu'au 'Z' : la connexion reste utilisable.
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// pgcopy: PostgreSQL COPY protocol over `wire` (CopyOutResponse 'H', CopyInResponse 'G',
+// CopyData 'd', CopyDone 'c', CopyFail 'f'). After an error the frames are read up to
+// 'Z', so the connection stays usable. Internal module: use vern_pg instead.
 
 import bytes
 import wire
 import query
 
-// Ajoute à [lines] les lignes complètes de [text] ; rend le reste (ligne inachevée).
+// Appends the complete lines of [text] to [lines]; returns the rest (unfinished line).
 fun splitLines(text: String, mut lines: List<String>): String {
     val parts = text.split("\n")
     var k = 0
@@ -25,7 +17,7 @@ fun splitLines(text: String, mut lines: List<String>): String {
     return parts.get(parts.size() - 1)
 }
 
-// COPY ... TO STDOUT : lignes du flux (sans le \n final de chacune).
+// COPY ... TO STDOUT: the lines of the stream (without their trailing \n).
 @unsafe
 pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
     wire.sendSimple(c, sql)?
@@ -37,13 +29,13 @@ pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
         val f = wire.readFrame(c)?
         val tag = f.tag
         if (tag == 100) {
-            // 'd' CopyData : le serveur envoie en général une ligne par trame
+            // 'd' CopyData: the server usually sends one line per frame
             pending = splitLines(pending + wire.stringFrom(f.raw(), f.len), lines)
         } else if (tag == 71) {
-            // 'G' : c'est un COPY FROM STDIN ; on l'abandonne proprement (CopyFail)
-            query.copyFail(c, "COPY FROM STDIN reçu par copyTo")?
+            // 'G': this is a COPY FROM STDIN; abort it cleanly (CopyFail)
+            query.copyFail(c, "COPY FROM STDIN received by copyTo")?
             if (failure == "") {
-                failure = "la requête est un COPY FROM STDIN, pas un COPY TO STDOUT : utilise `copyFrom`"
+                failure = "the query is a COPY FROM STDIN, not a COPY TO STDOUT: use `copyFrom`"
             }
         } else if (tag == 69) {
             val msg = wire.parseError(f.raw(), f.len)?
@@ -53,7 +45,7 @@ pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
         } else if (tag == 90) {
             done = true
         }
-        // 'H' CopyOutResponse, 'c' CopyDone, 'C' CommandComplete, 'S', 'N' : ignorés
+        // 'H' CopyOutResponse, 'c' CopyDone, 'C' CommandComplete, 'S', 'N': ignored
     }
     if (failure != "") {
         return Err(failure)
@@ -64,12 +56,12 @@ pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
     return Ok(lines)
 }
 
-// Envoie [data] en trames CopyData ('d') de 32 Ko au plus, puis CopyDone ('c').
+// Sends [data] in CopyData ('d') frames of at most 32 KB, then CopyDone ('c').
 @unsafe
 fun sendCopyData(c: Address, data: String): Result<Unit, String> {
     val total = data.size() as Long
     val block = 32768L
-    var b = bytes.builder(5 + (block as Int))   // un seul tampon, réutilisé par `clear`
+    var b = bytes.builder(5 + (block as Int))   // one buffer, reused by `clear`
     var pos = 0L
     while (pos < total) {
         var n = total - pos
@@ -89,7 +81,7 @@ fun sendCopyData(c: Address, data: String): Result<Unit, String> {
     return wire.send(c, b)
 }
 
-// COPY ... FROM STDIN : rend l'étiquette CommandComplete (ex. "COPY 2").
+// COPY ... FROM STDIN: returns the CommandComplete tag (e.g. "COPY 2").
 @unsafe
 pub fun copyFrom(c: Address, sql: String, data: String): Result<String, String> {
     wire.sendSimple(c, sql)?
@@ -101,7 +93,7 @@ pub fun copyFrom(c: Address, sql: String, data: String): Result<String, String> 
         val f = wire.readFrame(c)?
         val t = f.tag
         if (t == 71) {
-            // 'G' CopyInResponse : le serveur attend les données
+            // 'G' CopyInResponse: the server waits for the data
             sendCopyData(c, data)?
             gotIn = true
         } else if (t == 67) {
@@ -115,13 +107,13 @@ pub fun copyFrom(c: Address, sql: String, data: String): Result<String, String> 
         } else if (t == 90) {
             done = true
         }
-        // 'H'/'d'/'c' (COPY TO STDOUT lu par erreur), 'T', 'D', 'S', 'N' : ignorés
+        // 'H'/'d'/'c' (COPY TO STDOUT read by mistake), 'T', 'D', 'S', 'N': ignored
     }
     if (failure != "") {
         return Err(failure)
     }
     if (!gotIn) {
-        return Err("la requête n'est pas un COPY FROM STDIN (pas de CopyInResponse)")
+        return Err("the query is not a COPY FROM STDIN (no CopyInResponse)")
     }
     return Ok(tag)
 }

@@ -1,37 +1,28 @@
-// query (vern-pg) : requêtes du pilote vern-pg, au-dessus de `wire`.
-//
-// - Protocole simple ('Q', comme PQexec de libpq) pour une requête sans paramètre : une
-//   seule trame, plusieurs instructions séparées par `;` admises.
-// - Protocole étendu (Parse/Bind/Describe/Execute/Sync, en un seul envoi) pour une
-//   requête paramétrée : les valeurs passent séparément du texte SQL (aucune injection
-//   possible), en texte ; `null` est le NULL SQL (longueur -1 dans le Bind).
-// - Instructions préparées nommées (Parse + Sync une fois, puis Bind/Execute).
-// - Les réponses s'accumulent dans les listes de l'appelant (noms de colonnes, valeurs
-//   à plat, drapeaux NULL), sans copie intermédiaire. Tout est en texte (format 0).
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// query: requests over `wire`. Simple protocol ('Q') without parameters; extended
+// protocol (Parse/Bind/Describe/Execute/Sync in one send) with parameters, so values
+// never mix with the SQL text. Internal module: use vern_pg instead.
 
 import bytes
 import wire
 import sqlscan
 
-// Ce que rend une requête en plus des listes : lignes lues et étiquette du dernier
-// CommandComplete (ex. "SELECT 3", "INSERT 0 1").
+// Extra result of a query besides the lists: rows read, and the tag of the last
+// CommandComplete (e.g. "SELECT 3", "INSERT 0 1").
 pub struct Raw {
     pub val rows: Int
     pub val status: String
 }
 
-// Le nombre de $n (hors littéraux et commentaires) doit correspondre à la liste de
-// valeurs : sinon panique (bug du programme, pas une erreur attendue du serveur).
+// The number of $n (outside literals and comments) must match the value list. Otherwise
+// it panics: a bug in the program, not an expected server error.
 pub fun checkParams(sql: String, params: List<String?>): Unit {
     val n = sqlscan.countParams(sql)
     if (n != params.size()) {
-        panic("la requête contient ${n} référence(s) de paramètre mais la liste de valeurs en a ${params.size()}")
+        panic("the query has ${n} parameter reference(s) but the value list has ${params.size()}")
     }
 }
 
-// Taille des valeurs dans un Bind : longueur (4 octets) + texte, ou -1 seul pour NULL.
+// Size of the values in a Bind: length (4 bytes) + text, or -1 alone for NULL.
 fun valuesSize(params: List<String?>): Long {
     var t = 0L
     for (p in params) {
@@ -44,10 +35,10 @@ fun valuesSize(params: List<String?>): Long {
     return t
 }
 
-// Ajoute un Bind (portail anonyme, instruction [stmt], tout en texte) à [b].
+// Appends a Bind (unnamed portal, statement [stmt], all text) to [b].
 fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Unit {
     val at = wire.beginFrame(b, 66)   // 'B'
-    // corps : portail "" + instruction + formats (0) + valeurs + formats de résultat (0)
+    // body: portal "" + statement + formats (0) + values + result formats (0)
     wire.appendCStr(b, "")
     wire.appendCStr(b, stmt)
     b.appendBE16(0)
@@ -64,7 +55,7 @@ fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Un
     wire.endFrame(b, at)
 }
 
-// Describe du portail anonyme ('D', 'P', ""), Execute de toutes ses lignes, puis Sync.
+// Describe of the unnamed portal ('D', 'P', ""), Execute for all its rows, then Sync.
 fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
     if (describe) {
         val d = wire.beginFrame(b, 68)
@@ -80,15 +71,15 @@ fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
     wire.endFrame(b, y)
 }
 
-// Requête sans paramètre, protocole simple.
+// Query without parameters, simple protocol.
 @unsafe
 pub fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
     wire.sendSimple(c, sql)?
     return readAnswer(c, columns, values, nulls)
 }
 
-// Requête paramétrée, protocole étendu : Parse (instruction anonyme, types déduits par
-// le serveur), Bind, Describe, Execute, Sync, en un seul envoi.
+// Parameterized query, extended protocol: Parse (unnamed statement, types inferred by the
+// server), Bind, Describe, Execute, Sync, in one send.
 @unsafe
 pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
     checkParams(sql, params)
@@ -104,8 +95,8 @@ pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns:
     return readAnswer(c, columns, values, nulls)
 }
 
-// Prépare l'instruction nommée [name] côté serveur (Parse + Sync) : le SQL n'est analysé
-// qu'une fois, `runPrepared` l'exécute ensuite.
+// Prepares the named statement [name] on the server (Parse + Sync). The SQL is parsed
+// only once; `runPrepared` runs it afterwards.
 @unsafe
 pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
     var b = bytes.builder(32 + name.size() + sql.size())
@@ -123,8 +114,8 @@ pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
     readAnswer(c, columns, values, nulls)?
 }
 
-// Exécute l'instruction préparée [name] (Bind + [Describe] + Execute + Sync, un seul
-// envoi). Le nombre de valeurs est imposé par l'instruction : le serveur refuse sinon.
+// Runs the prepared statement [name] (Bind + [Describe] + Execute + Sync, one send). The
+// statement fixes the number of values: the server refuses otherwise.
 @unsafe
 pub fun runPrepared(c: Address, name: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
     var b = bytes.builder(64 + name.size() + (valuesSize(params) as Int) + 32)
@@ -134,8 +125,8 @@ pub fun runPrepared(c: Address, name: String, params: List<String?>, describe: B
     return readAnswer(c, columns, values, nulls)
 }
 
-// Lit les réponses jusqu'au ReadyForQuery ('Z') dans les listes de l'appelant. Une
-// erreur du serveur ('E') est rendue après le 'Z' : la connexion reste utilisable.
+// Reads the answers up to ReadyForQuery ('Z') into the caller's lists. A server error
+// ('E') is returned after the 'Z', so the connection stays usable.
 @unsafe
 pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
     var rows = 0
@@ -149,7 +140,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
         val body = m.raw()
         val len = m.len
         if (tag == 68) {
-            // 'D' DataRow : nombre de colonnes, puis longueur (-1 = NULL) et texte de chacune
+            // 'D' DataRow: column count, then length (-1 = NULL) and text of each
             if (len < 2L) {
                 return Err(corrupt("DataRow"))
             }
@@ -177,7 +168,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
             }
             rows += 1
         } else if (tag == 84) {
-            // 'T' RowDescription : nom de chaque colonne, suivi de 18 octets de description
+            // 'T' RowDescription: name of each column, followed by 18 bytes of description
             if (len < 2L) {
                 return Err(corrupt("RowDescription"))
             }
@@ -198,7 +189,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
             val tagText = wire.readCStr(body, 0L, len)?
             status = tagText.a
         } else if (tag == 69) {
-            // 'E' ErrorResponse : gardé jusqu'au 'Z'
+            // 'E' ErrorResponse: kept until the 'Z'
             if (!failed) {
                 failure = wire.parseError(body, len)?
                 failed = true
@@ -206,13 +197,13 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
         } else if (tag == 90) {
             done = true
         } else if (tag == 71) {
-            // 'G' CopyInResponse sur une requête ordinaire : COPY ... FROM STDIN s'écrit
-            // avec `copyFrom` ; on termine le flux (CopyFail) pour rester en phase.
-            copyFail(c, "COPY FROM STDIN : utilise `copyFrom`")?
+            // 'G' CopyInResponse to a plain query: COPY ... FROM STDIN is written with
+            // `copyFrom`. End the stream (CopyFail) to stay in phase.
+            copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
         }
         // '1' ParseComplete, '2' BindComplete, 'n' NoData, 'I' EmptyQueryResponse,
         // 's' PortalSuspended, 'S' ParameterStatus, 'N' NoticeResponse, 'H'/'d'/'c'
-        // (COPY TO STDOUT lu par erreur) : ignorés
+        // (COPY TO STDOUT read by mistake): ignored
     }
     if (failed) {
         return Err(failure)
@@ -220,7 +211,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
     return Ok(Raw { rows = rows, status = status })
 }
 
-// CopyFail ('f') avec un message : le serveur abandonne le COPY FROM STDIN en cours.
+// CopyFail ('f') with a message: the server aborts the COPY FROM STDIN in progress.
 @unsafe
 pub fun copyFail(c: Address, why: String): Result<Unit, String> {
     var b = bytes.builder(why.size() + 6)
@@ -230,4 +221,4 @@ pub fun copyFail(c: Address, why: String): Result<Unit, String> {
     return wire.send(c, b)
 }
 
-fun corrupt(what: String): String = "trame ${what} invalide du serveur (tronquée ou corrompue)"
+fun corrupt(what: String): String = "invalid ${what} frame from the server (truncated or corrupt)"

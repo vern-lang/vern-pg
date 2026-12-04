@@ -1,33 +1,18 @@
-// wire (vern-pg) : couche basse du pilote PostgreSQL vern-pg (protocole v3, chapitre 55 de
-// la documentation PostgreSQL), écrite en Vern au-dessus de `net` et `net.tls`.
-//
-// - Bloc de connexion (tas) : état du socket, tampon de lecture, mode TLS, état de la
-//   transaction (octet du dernier ReadyForQuery), file des notifications reçues pendant
-//   une requête. Toutes les fonctions prennent son adresse ; vern-pg le possède
-//   (`Connection`, libéré par `@drop`) et le prête (`Transaction`).
-// - Écriture des trames : dans un `bytes.ByteBuilder` (tampon qui grandit, libéré par
-//   son `@drop` : aucune taille à calculer ni `free` à écrire) ; `beginFrame` écrit le
-//   type et une longueur provisoire, `endFrame` la remplit, `send` envoie le tout en un
-//   seul appel (plusieurs trames à la suite possibles).
-// - Lecture : le tampon de 64 Ko se remplit par gros blocs (un seul `recv` pour beaucoup
-//   de petites trames) ; le corps rendu par `readFrame` pointe DANS le tampon et reste
-//   valide jusqu'au `readFrame` suivant. Toute lecture dans un corps est bornée par sa
-//   longueur : une trame tronquée ou corrompue rend `Err`, jamais une lecture hors trame.
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// wire: low-level layer of the driver (PostgreSQL protocol v3, manual chapter 55).
+// A frame body from readFrame points into the read buffer: valid until the next readFrame.
+// Internal module: its API may change, use vern_pg instead.
 
 import sys.libc
 import net.socket
 import net.tls
 import bytes
 
-// --- Bloc de connexion ---
-//
-// [0] état du socket (Address, `net.socket`)   [8] tampon de lecture (Address)
-// [16] capacité du tampon (Long)                [24] octets lus (Long)
-// [32] position de lecture (Long)               [40] TLS (Int : 1 = session TLS)
-// [44] état de la transaction (Int : 'I', 'T', 'E' ; 0 avant le premier 'Z')
-// [48] file des notifications (Address, 0 = vide) [56] sa longueur [64] sa capacité
+// Connection block layout (raw heap block, freed by `close`):
+// [0] socket state (Address, `net.socket`)     [8] read buffer (Address)
+// [16] buffer capacity (Long)                  [24] bytes read (Long)
+// [32] read position (Long)                    [40] TLS (Int: 1 = TLS session)
+// [44] transaction status (Int: 'I', 'T', 'E'; 0 before the first 'Z')
+// [48] notification queue (Address, 0 = empty) [56] its length [64] its capacity
 
 @unsafe
 pub fun newConn(st: Address, useTls: Bool): Address {
@@ -51,14 +36,14 @@ pub fun socketOf(c: Address): Address = Memory.read<Address>(c, 0L)
 @unsafe
 pub fun isTls(c: Address): Bool = Memory.read<Int>(c, 40L) == 1
 
-// Octet d'état du dernier ReadyForQuery : 'I' (73) hors transaction, 'T' (84) dans une
-// transaction, 'E' (69) dans une transaction en erreur.
+// Status byte of the last ReadyForQuery: 'I' (73) idle, 'T' (84) in a transaction,
+// 'E' (69) in a failed transaction.
 @unsafe
 pub fun txStatus(c: Address): Int = Memory.read<Int>(c, 44L)
 
-// Fin de session : Terminate ('X') par le même canal que le reste (chiffré en TLS),
-// fermeture du canal, libération du tampon, de la file et du bloc. Erreurs ignorées :
-// le serveur a pu fermer la connexion avant nous.
+// End of session: Terminate ('X') sent over the same channel (encrypted under TLS), then
+// the channel is closed and the buffer, queue and block are freed. Errors are ignored:
+// the server may have closed the connection first.
 @unsafe
 pub fun close(c: Address): Unit {
     var b = bytes.builder(5)
@@ -79,19 +64,17 @@ pub fun close(c: Address): Unit {
     Memory.free(c)
 }
 
-// Délai de lecture (null = sans limite) : au-delà, la lecture rend `Err` (« délai
-// d'attente dépassé ») ; les octets déjà reçus restent dans le tampon.
+// Read timeout (null = no limit): past it, reads return Err. Bytes already received stay
+// in the buffer.
 @unsafe
 pub fun setReadTimeout(c: Address, timeout: Duration?): Result<Unit, String> {
-    val r = socket.setTimeout(socketOf(c), libc.SO_RCVTIMEO(), 2, timeout, "délai de lecture")
+    val r = socket.setTimeout(socketOf(c), libc.SO_RCVTIMEO(), 2, timeout, "read timeout")
     if (r.isErr()) {
         return Err(r.error().message)
     }
 }
 
-// --- Canal (clair ou TLS) ---
-
-// Au plus [n] octets dans [dst] ; 0 = fin du flux.
+// At most [n] bytes into [dst]; 0 = end of stream.
 @unsafe
 fun recvInto(c: Address, dst: Address, n: Long): Result<Long, String> {
     if (isTls(c)) {
@@ -108,7 +91,7 @@ fun recvInto(c: Address, dst: Address, n: Long): Result<Long, String> {
     return Ok(k.unwrap())
 }
 
-// Envoie les [n] octets de [p].
+// Sends the [n] bytes of [p].
 @unsafe
 pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
     if (isTls(c)) {
@@ -124,10 +107,8 @@ pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
     }
 }
 
-// --- Écriture des trames ---
-
-// Commence une trame de type [tag] (octet ASCII du protocole) : type, puis longueur
-// provisoire ; rend la position du champ longueur, à passer à `endFrame`.
+// Starts a frame of type [tag] (ASCII byte of the protocol): type, then a provisional
+// length. Returns the position of the length field, to pass to `endFrame`.
 pub fun beginFrame(mut b: bytes.ByteBuilder, tag: Int): Int {
     b.append(tag as UByte)
     val at = b.size()
@@ -135,24 +116,24 @@ pub fun beginFrame(mut b: bytes.ByteBuilder, tag: Int): Int {
     return at
 }
 
-// Termine la trame dont le champ longueur est en [at] : la longueur se compte elle-même
-// mais pas l'octet de type.
+// Ends the frame whose length field is at [at]: the length counts itself but not the
+// type byte.
 pub fun endFrame(mut b: bytes.ByteBuilder, at: Int): Unit {
     b.setBE32(at, b.size() - at)
 }
 
-// Texte terminé par zéro (une `String` Vern n'a jamais d'octet nul).
+// Zero-terminated text (a Vern String never contains a zero byte).
 pub fun appendCStr(mut b: bytes.ByteBuilder, s: String): Unit {
     b.appendText(s)
     b.append(0u8)
 }
 
-// Envoie tout le contenu de [b], en un seul appel.
+// Sends all of [b] in one call.
 @unsafe
 pub fun send(c: Address, b: bytes.ByteBuilder): Result<Unit, String> = sendAll(c, b.rawData(), b.size() as Long)
 
-// Écriture brute dans la file des notifications (bloc géré par `enqueue`, capacité déjà
-// vérifiée) : entier 32 bits gros-boutiste à l'octet [n], puis [m] octets de [src].
+// Raw write into the notification queue (block managed by `enqueue`, capacity already
+// checked): big-endian 32-bit integer at byte [n], then [m] bytes of [src].
 @unsafe
 fun putBE32(buf: Address, n: Long, v: Long): Long {
     var i = 0
@@ -170,7 +151,7 @@ fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
     }
 }
 
-// Requête du protocole simple ('Q' + texte + zéro), en un seul envoi.
+// Simple query ('Q' + text + zero), sent in one call.
 @unsafe
 pub fun sendSimple(c: Address, sql: String): Result<Unit, String> {
     var b = bytes.builder(sql.size() + 6)
@@ -180,10 +161,8 @@ pub fun sendSimple(c: Address, sql: String): Result<Unit, String> {
     return send(c, b)
 }
 
-// --- Lecture des trames ---
-
-// Trame lue dans le tampon : le corps est un emprunt (rien à libérer) valable jusqu'au
-// `readFrame` suivant.
+// Frame read from the buffer. The body is a borrow (nothing to free), valid until the
+// next `readFrame`.
 pub struct Frame {
     pub val tag: Int
     val body: Address
@@ -195,9 +174,9 @@ pub fun Frame.raw(): Address = this.body
 
 pub @drop fun Frame.close(): Unit = ()
 
-// Garantit [needed] octets lisibles à partir de la position : compacte le tampon,
-// l'agrandit si une trame dépasse sa capacité, puis lit le socket. Les octets reçus sont
-// comptés au fur et à mesure : après un délai dépassé, rien n'est perdu.
+// Ensures [needed] readable bytes from the position: compacts the buffer, grows it if a
+// frame exceeds its capacity, then reads the socket. Received bytes are counted as they
+// arrive, so nothing is lost after a timeout.
 @unsafe
 fun refill(c: Address, needed: Long): Result<Unit, String> {
     var pos = Memory.read<Long>(c, 32L)
@@ -223,15 +202,14 @@ fun refill(c: Address, needed: Long): Result<Unit, String> {
     while (len < needed) {
         val n = recvInto(c, Memory.offset(buf, len), capa - len)?
         if (n == 0L) {
-            return Err("connexion fermée par le serveur")
+            return Err("connection closed by the server")
         }
         len += n
         Memory.write<Long>(c, 24L, own len)
     }
 }
 
-// Lit la trame suivante, quelle qu'elle soit. Un ReadyForQuery ('Z') met à jour l'état
-// de la transaction.
+// Reads the next frame, whatever it is. A ReadyForQuery ('Z') updates the transaction status.
 @unsafe
 pub fun readAny(c: Address): Result<Frame, String> {
     refill(c, 5L)?
@@ -240,7 +218,7 @@ pub fun readAny(c: Address): Result<Frame, String> {
     val tag = Memory.read<UByte>(head, 0L) as Int
     val total = readBE32(head, 1L)
     if (total < 4L || total > 1073741824L) {
-        return Err("trame invalide du serveur : longueur ${total}")
+        return Err("invalid frame from the server: length ${total}")
     }
     val bodyLen = total - 4L
     refill(c, 5L + bodyLen)?
@@ -253,8 +231,8 @@ pub fun readAny(c: Address): Result<Frame, String> {
     return Ok(Frame { tag = tag, body = body, len = bodyLen })
 }
 
-// Lit la trame suivante d'une réponse : une notification ('A') arrivée entre-temps est
-// mise en file pour `waitNotification` (comme libpq) et n'est pas rendue.
+// Reads the next frame of a reply. A notification ('A') arriving meanwhile is queued for
+// `waitNotification` (as in libpq) and is not returned.
 @unsafe
 pub fun readFrame(c: Address): Result<Frame, String> {
     while (true) {
@@ -264,11 +242,11 @@ pub fun readFrame(c: Address): Result<Frame, String> {
         }
         enqueue(c, f.raw(), f.len)
     }
-    return Err("bug interne : boucle de lecture")
+    return Err("internal bug: read loop")
 }
 
-// Lit les trames jusqu'au ReadyForQuery ('Z') : remet le protocole en phase après une
-// erreur, la connexion reste utilisable.
+// Reads frames up to ReadyForQuery ('Z'): puts the protocol back in phase after an error.
+// The connection stays usable.
 @unsafe
 pub fun drainToReady(c: Address): Result<Unit, String> {
     var done = false
@@ -278,7 +256,7 @@ pub fun drainToReady(c: Address): Result<Unit, String> {
     }
 }
 
-// --- File des notifications : [longueur BE32][corps de la trame 'A'] à la suite ---
+// Notification queue: a sequence of [BE32 length][body of an 'A' frame].
 
 @unsafe
 fun enqueue(c: Address, body: Address, n: Long): Unit {
@@ -299,7 +277,7 @@ fun enqueue(c: Address, body: Address, n: Long): Unit {
     Memory.write<Long>(c, 56L, own (len + 4L + n))
 }
 
-// Première notification en file (corps copié), ou null si la file est vide.
+// First queued notification (body copied), or null if the queue is empty.
 @unsafe
 pub fun dequeue(c: Address): Bytes? {
     val len = Memory.read<Long>(c, 56L)
@@ -315,9 +293,9 @@ pub fun dequeue(c: Address): Bytes? {
     return out.take()
 }
 
-// --- Lecture dans un corps de trame (bornée par sa longueur) ---
+// Reads inside a frame body, bounded by its length: a corrupt frame gives Err, never a read past it.
 
-// Entier 32 bits gros-boutiste lu en [o] (signé : un NULL de DataRow vaut -1).
+// Big-endian 32-bit integer read at [o] (signed: a NULL in DataRow is -1).
 @unsafe
 pub fun readBE32(p: Address, o: Long): Long {
     var v = 0L
@@ -332,7 +310,7 @@ pub fun readBE32(p: Address, o: Long): Long {
     return v
 }
 
-// Entier 16 bits gros-boutiste lu en [o].
+// Big-endian 16-bit integer read at [o].
 @unsafe
 pub fun readBE16(p: Address, o: Long): Int {
     val a = Memory.read<UByte>(p, o) as Int
@@ -340,8 +318,8 @@ pub fun readBE16(p: Address, o: Long): Int {
     return (a shl 8) or b
 }
 
-// Texte terminé par zéro lu en [o] dans un corps de [end] octets, et sa taille zéro
-// compris. Pas de zéro avant la fin du corps : trame corrompue, `Err`.
+// Zero-terminated text read at [o] in a body of [end] bytes, with its size zero included.
+// No zero before the end of the body: corrupt frame, Err.
 pub struct Pair {
     pub val a: String
     pub val b: Long
@@ -354,13 +332,13 @@ pub fun readCStr(p: Address, o: Long, end: Long): Result<Pair, String> {
         n += 1L
     }
     if (o + n >= end) {
-        return Err("trame invalide du serveur : texte sans zéro final")
+        return Err("invalid frame from the server: text without final zero")
     }
     return Ok(Pair { a = stringFrom(Memory.offset(p, o), n), b = n + 1L })
 }
 
-// Nouvelle `String` copiée des [n] octets de [p], sans validation UTF-8 : la session est
-// en `client_encoding=UTF8` et le protocole texte ne transporte pas d'octet nul.
+// New String copied from the [n] bytes of [p], without UTF-8 validation: the session uses
+// client_encoding=UTF8 and the text protocol never carries a zero byte.
 @unsafe
 pub fun stringFrom(p: Address, n: Long): String {
     val buf = Memory.stringBuffer(n + 1L)
@@ -368,8 +346,8 @@ pub fun stringFrom(p: Address, n: Long): String {
     return Memory.stringFinish(buf, n)
 }
 
-// Message d'un ErrorResponse ('E') : champs (un octet de type, texte terminé par zéro),
-// liste finie par un octet nul. Rend « message (code XXXXX) ».
+// Message of an ErrorResponse ('E'): fields (one type byte, zero-terminated text), the list
+// ends with a zero byte. Returns "message (code XXXXX)".
 @unsafe
 pub fun parseError(body: Address, len: Long): Result<String, String> {
     var cur = 0L

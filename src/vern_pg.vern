@@ -1,23 +1,6 @@
-// vern_pg : pilote PostgreSQL natif, écrit en Vern (protocole v3 au-dessus de `net`
-// et `net.tls`, sans libpq ni autre bibliothèque C que libssl pour TLS).
-//
-// - `connect(conninfo)` : chaîne de connexion libpq (`host=... dbname=... user=...` ou
-//   URI `postgresql://...`), variables PG* et ~/.pgpass, sockets Unix, `sslmode`
-//   (`conninfo`, `session`). Authentification trust, password, md5,
-//   scram-sha-256. Une connexion refusée est un `Err` avec un message clair.
-// - `Connection` se ferme toute seule en fin de portée (`@drop` : Terminate puis
-//   fermeture du canal) ; `close(own db)` la ferme plus tôt.
-// - `exec` / `query` / `read`, avec ou sans paramètres `List<String?>` (`null` = NULL
-//   SQL ; valeurs passées séparément du SQL, aucune injection) ; `Row` et `Table`.
-// - `prepare` / `execPrepared` / `readPrepared`, `copyTo` / `copyFrom`, `listen` /
-//   `unlisten` / `waitNotification`, `setReadTimeout`, bytea par `getBytes`.
-// - `db.transaction({ tx -> ... })` : BEGIN, COMMIT si le corps rend Ok, ROLLBACK s'il
-//   rend Err (ou si `?` propage une erreur) ; `Transaction` est `@transient` (passée en
-//   argument, jamais stockée) et offre les mêmes requêtes que la connexion.
-//
-// Tout est en texte (`client_encoding=UTF8`, format 0) : un paramètre est une `String`
-// convertie par PostgreSQL selon le type de la colonne. `Row.get(i)` lit un NULL SQL
-// comme une chaîne vide ; `Row.column(nom)` le rend `null`.
+// Public API of the PostgreSQL driver: connections, queries, transactions,
+// COPY and LISTEN/NOTIFY. Values are text: a parameter is a String that the
+// server converts to the column type.
 
 import wire
 import query
@@ -27,38 +10,36 @@ import session
 import pgcopy
 import notify
 
-// Connexion ouverte : bloc de connexion (`wire`), libéré par `@drop`.
+// Open connection: holds the wire block, freed by @drop.
 pub struct Connection {
     val heap: Address
 }
 
-// Fin de portée : Terminate, fermeture du canal, libération (appelée automatiquement).
+// Called automatically at end of scope: Terminate, close the channel, free the block.
 @unsafe
 pub @drop fun Connection.close(): Unit {
     wire.close(this.heap)
 }
 
-// Transaction en cours (`db.transaction`) : emprunte le bloc de sa connexion, ne le
-// libère jamais. Transitoire : se passe en argument, ne se stocke pas.
+// Borrows the connection's block and never frees it. Transient: pass it as an
+// argument, do not store it.
 @transient
 pub struct Transaction {
     val heap: Address
 }
 
-// --- Lignes ---
-
 pub struct Row {
-    pub val values: List<String>   // texte de chaque colonne (NULL SQL -> "" pour get)
-    pub val names: List<String>    // nom de chaque colonne
-    pub val nulls: List<Bool>      // la colonne vaut-elle NULL ?
+    pub val values: List<String>   // column text (SQL NULL -> "")
+    pub val names: List<String>    // name of each column
+    pub val nulls: List<Bool>      // is the column SQL NULL?
 }
 
-// Colonne i (panique hors bornes, comme List.get).
+// Column i (panics when out of range, like List.get).
 pub fun Row.get(i: Int): String = values.get(i)
 
 pub fun Row.size(): Int = values.size()
 
-// Nom de la colonne i (panique hors bornes).
+// Name of column i (panics when out of range).
 pub fun Row.name(i: Int): String = names.get(i)
 
 fun indexIn(names: List<String>, name: String): Result<Int, String> {
@@ -70,10 +51,10 @@ fun indexIn(names: List<String>, name: String): Result<Int, String> {
         }
         i += 1
     }
-    return Err("colonne inconnue : $name")
+    return Err("unknown column: $name")
 }
 
-// Valeur de la colonne nommée : Err (avec le nom) si elle est absente, Ok(null) si NULL.
+// Value of the named column: Err (with the name) if absent, Ok(null) if SQL NULL.
 pub fun Row.column(name: String): Result<String?, String> {
     val i = indexIn(names, name)?
     if (nulls.get(i)) {
@@ -88,14 +69,14 @@ pub fun Row.columnIsNull(name: String): Result<Bool, String> {
     return Ok(nulls.get(i))
 }
 
-// Cellule bytea (texte "\x..." du protocole) décodée en `Bytes`.
+// bytea cell (protocol text form "\x...") decoded to Bytes.
 pub fun Row.getBytes(i: Int): Result<Bytes, String> = sqlscan.bytesOfHexText(values.get(i))
 
-// Résultat lu en bloc : noms une seule fois, valeurs et drapeaux NULL à plat (ligne par
-// ligne) ; plus économe que `query` pour beaucoup de lignes.
+// Whole result read at once: names stored once, values and NULL flags flat
+// (row by row). Cheaper than query for many rows.
 pub struct Table {
     pub val columns: List<String>
-    pub val values: List<String>    // cellule (i, j) en i * columnCount + j ; NULL -> ""
+    pub val values: List<String>    // cell (i, j) at i * columnCount + j; NULL -> ""
     pub val nulls: List<Bool>
     pub val rowCount: Int
 }
@@ -110,9 +91,7 @@ pub fun Table.getBytes(i: Int, j: Int): Result<Bytes, String> = sqlscan.bytesOfH
 
 pub fun Table.columnIndex(name: String): Result<Int, String> = indexIn(columns, name)
 
-// --- Connexion ---
-
-// Connexion décrite par [info] (voir `conninfo`).
+// Connection described by [info] (see conninfo).
 @unsafe
 pub fun connect(info: String): Result<Connection, String> {
     val p = conninfo.resolve(info)?
@@ -120,8 +99,8 @@ pub fun connect(info: String): Result<Connection, String> {
     return Ok(Connection { heap = c })
 }
 
-// Forme historique : TCP vers [host]:[port] ; TLS si le serveur l'accepte, certificat
-// vérifié (nom compris) si [verify] ; [certFile]/[keyFile] : certificat client.
+// Legacy overload: TCP to [host]:[port]. TLS when the server offers it, certificate
+// checked (host name included) if [verify]. [certFile]/[keyFile]: client certificate.
 @unsafe
 pub fun connect(host: String, port: Int, user: String, password: String?, database: String, verify: Bool = true, certFile: String = "", keyFile: String = ""): Result<Connection, String> {
     val p = conninfo.Params {
@@ -134,14 +113,12 @@ pub fun connect(host: String, port: Int, user: String, password: String?, databa
     return Ok(Connection { heap = c })
 }
 
-// Ferme la connexion avant la fin de sa portée (sinon automatique).
+// Closes the connection before the end of its scope (otherwise automatic).
 pub fun close(own c: Connection): Result<Unit, String> = Ok(())
 
-// Délai de lecture des réponses (null = sans limite) ; au-delà : Err.
+// Read timeout for server replies (null = no limit); past it: Err.
 @unsafe
 pub fun Connection.setReadTimeout(timeout: Duration?): Result<Unit, String> = wire.setReadTimeout(this.heap, timeout)
-
-// --- Requêtes (communes à Connection et Transaction) ---
 
 @unsafe
 fun execOn(c: Address, sql: String): Result<Unit, String> {
@@ -186,7 +163,7 @@ fun runPrepared(c: Address, name: String, params: List<String?>): Result<Table, 
     return Ok(Table { columns = columns, values = values, nulls = nulls, rowCount = r.rows })
 }
 
-// Une Row par ligne (chacune avec sa copie des noms de colonnes, pour `column`).
+// One Row per line, each with its own copy of the column names (for column).
 fun rowsOf(t: Table): List<Row> {
     var rows = mutableListOf<Row>()
     val nc = t.columns.size()
@@ -204,31 +181,30 @@ fun rowsOf(t: Table): List<Row> {
     return rows
 }
 
-// Requête sans résultat utile (INSERT, UPDATE, CREATE..., plusieurs instructions admises).
+// Statement with no useful result (INSERT, UPDATE, CREATE...). Several statements allowed.
 @unsafe
 pub fun Connection.exec(sql: String): Result<Unit, String> = execOn(this.heap, sql)
 
-// Variante paramétrée : $1, $2... prennent leurs valeurs dans [params] ; un nombre de $n
-// différent de la taille de la liste est une panique (bug du programme).
+// Parameterized variant: $1, $2... take their values from [params]. A $n count that
+// differs from the list size panics (a bug in the program).
 @unsafe
 pub fun Connection.exec(sql: String, params: List<String?>): Result<Unit, String> = execParams(this.heap, sql, params)
 
-// Toutes les lignes du résultat.
+// All rows of the result.
 @unsafe
 pub fun Connection.query(sql: String): Result<List<Row>, String> = Ok(rowsOf(readOn(this.heap, sql)?))
 
 @unsafe
 pub fun Connection.query(sql: String, params: List<String?>): Result<List<Row>, String> = Ok(rowsOf(readParams(this.heap, sql, params)?))
 
-// Tout le résultat en un seul `Table`.
+// Whole result as one Table.
 @unsafe
 pub fun Connection.read(sql: String): Result<Table, String> = readOn(this.heap, sql)
 
 @unsafe
 pub fun Connection.read(sql: String, params: List<String?>): Result<Table, String> = readParams(this.heap, sql, params)
 
-// Instruction nommée analysée une fois côté serveur, exécutée ensuite par
-// `execPrepared` / `readPrepared`.
+// Named statement parsed once on the server, then run by execPrepared / readPrepared.
 @unsafe
 pub fun Connection.prepare(name: String, sql: String): Result<Unit, String> = query.prepare(this.heap, name, sql)
 
@@ -240,14 +216,14 @@ pub fun Connection.execPrepared(name: String, params: List<String?>): Result<Uni
 @unsafe
 pub fun Connection.readPrepared(name: String, params: List<String?>): Result<Table, String> = runPrepared(this.heap, name, params)
 
-// COPY ... TO STDOUT : lignes du flux ; COPY ... FROM STDIN : étiquette (ex. "COPY 3").
+// COPY ... TO STDOUT: the lines of the stream. COPY ... FROM STDIN: the command tag (e.g. "COPY 3").
 @unsafe
 pub fun Connection.copyTo(sql: String): Result<List<String>, String> = pgcopy.copyTo(this.heap, sql)
 
 @unsafe
 pub fun Connection.copyFrom(sql: String, data: String): Result<String, String> = pgcopy.copyFrom(this.heap, sql, data)
 
-// LISTEN / UNLISTEN ; `waitNotification` bloque (hors requête) jusqu'à la suivante.
+// LISTEN / UNLISTEN. waitNotification blocks (outside any query) until the next notification.
 @unsafe
 pub fun Connection.listen(channel: String): Result<Unit, String> = notify.listen(this.heap, channel)
 
@@ -257,18 +233,17 @@ pub fun Connection.unlisten(channel: String): Result<Unit, String> = notify.unli
 @unsafe
 pub fun Connection.waitNotification(): Result<notify.Notification, String> = notify.waitNotification(this.heap)
 
-// --- Transactions ---
-
-// BEGIN, corps, puis COMMIT si le corps rend Ok et ROLLBACK sinon. Le corps finit par sa
-// dernière requête (`tx.exec(...)`, sans `?`). Une requête du corps en échec dont l'erreur
-// a été ignorée laisse la transaction en erreur : ROLLBACK et Err (PostgreSQL répondrait
-// au COMMIT par un ROLLBACK silencieux). Imbrication : Err.
+// BEGIN, body, then COMMIT if the body returns Ok and ROLLBACK otherwise. The body ends
+// with its last query (tx.exec(...), without ?). If a failed query's error was ignored,
+// the transaction is in error: ROLLBACK and Err (PostgreSQL would answer COMMIT with a
+// silent ROLLBACK). Nested transactions: Err.
 @unsafe
 pub fun Connection.transaction(body: (Transaction) -> Result<Unit, String>): Result<Unit, String> {
     val c = this.heap
     val st = wire.txStatus(c)
+    // ReadyForQuery status 'T' (84) or 'E' (69): already inside a transaction.
     if (st == 84 || st == 69) {
-        return Err("transaction imbriquée refusée en v1 (SAVEPOINT prévu plus tard)")
+        return Err("nested transactions not supported in v1 (SAVEPOINT planned later)")
     }
     execOn(c, "BEGIN")?
     val r = body(Transaction { heap = c })
@@ -278,7 +253,7 @@ pub fun Connection.transaction(body: (Transaction) -> Result<Unit, String>): Res
     }
     if (wire.txStatus(c) == 69) {
         execOn(c, "ROLLBACK")?
-        return Err("transaction annulée (ROLLBACK) : une requête du corps a échoué et son erreur a été ignorée ; propage-la avec `?`")
+        return Err("transaction rolled back (ROLLBACK): a query in the body failed and its error was ignored; propagate it with `?`")
     }
     execOn(c, "COMMIT")?
     return r
@@ -313,5 +288,5 @@ pub fun Transaction.readPrepared(name: String, params: List<String?>): Result<Ta
 @unsafe
 pub fun Transaction.copyFrom(sql: String, data: String): Result<String, String> = pgcopy.copyFrom(this.heap, sql, data)
 
-// Version du pilote.
-pub fun version(): String = "vern-pg 0.1.0"
+// Driver version.
+pub fun version(): String = "vern-pg 0.1.1"

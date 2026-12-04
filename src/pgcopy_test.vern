@@ -1,5 +1,5 @@
-// Tests de pgcopy contre un vrai serveur (VERN_PG_URL ; sans elle : rien à
-// vérifier) : COPY TO STDOUT, COPY FROM STDIN (dont plus de 32 Ko), erreurs.
+// pgcopy tests against a real server (VERN_PG_URL; without it nothing is checked):
+// COPY TO STDOUT, COPY FROM STDIN (including more than 32 KB), errors.
 import testing
 import vern_pg as pg
 
@@ -25,7 +25,7 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t2 (id int, name text)")?
     testing.assertEquals(db.copyFrom("COPY t2 FROM STDIN", "1\ta\n2\tb\n")?, "COPY 2")
-    // plus de 32 Ko : plusieurs trames CopyData
+    // more than 32 KB: several CopyData frames
     var big = ""
     for (i in 1..3000) {
         big = big + "${i}\tligne numéro ${i}\n"
@@ -42,10 +42,10 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     }
     val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t3 (id int)")?
-    testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "pas un entier\n").error(), "integer")
+    testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "not an integer\n").error(), "integer")
     testing.assertContains(db.copyTo("COPY t3 FROM STDIN").error(), "copyFrom")
-    testing.assertContains(db.copyFrom("SELECT 1", "").error(), "pas un COPY FROM STDIN")
-    testing.assertErr(db.exec("COPY t3 FROM STDIN"), "COPY FROM STDIN par exec : abandonné")
+    testing.assertContains(db.copyFrom("SELECT 1", "").error(), "not a COPY FROM STDIN")
+    testing.assertErr(db.exec("COPY t3 FROM STDIN"), "COPY FROM STDIN via exec: aborted")
     val after = db.read("SELECT count(*) FROM t3")?
-    testing.assertEquals(after.get(0, 0), "0", "connexion réutilisable")
+    testing.assertEquals(after.get(0, 0), "0", "connection reusable")
 }

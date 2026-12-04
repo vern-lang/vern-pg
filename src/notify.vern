@@ -1,23 +1,18 @@
-// notify (vern-pg) : LISTEN / UNLISTEN et attente des notifications (NotificationResponse
-// 'A' : pid BE32 du serveur émetteur, canal et contenu, deux textes terminés par zéro).
-//
-// Une notification reçue pendant une requête est mise en file par `wire.readFrame` ;
-// `waitNotification` rend d'abord celles de la file, puis attend la suivante. À appeler
-// hors requête ; `Connection.setReadTimeout` borne l'attente.
-//
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// notify: LISTEN / UNLISTEN and waiting for NotificationResponse ('A') messages.
+// Notifications arriving during a query are queued by `wire.readFrame`; call
+// `waitNotification` outside a query. Internal module: use vern_pg instead.
 
 import wire
 
-// Notification reçue : canal, contenu (vide si le NOTIFY n'en avait pas), pid du
-// processus serveur émetteur.
+// Received notification: channel, payload (empty if the NOTIFY had none), and the pid of
+// the sending server process.
 pub struct Notification {
     pub val channel: String
     pub val payload: String
     pub val pid: Int
 }
 
-// Identifiant entre guillemets, chaque " interne doublé.
+// Quoted identifier: each inner " is doubled.
 pub fun quoteIdent(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
 
 @unsafe
@@ -43,11 +38,11 @@ pub fun listen(c: Address, channel: String): Result<Unit, String> = simple(c, "L
 @unsafe
 pub fun unlisten(c: Address, channel: String): Result<Unit, String> = simple(c, "UNLISTEN ${quoteIdent(channel)}")
 
-// Décode le corps d'une trame 'A'.
+// Decodes the body of an 'A' frame.
 @unsafe
 pub fun decode(body: Address, len: Long): Result<Notification, String> {
     if (len < 6L) {
-        return Err("trame de notification invalide du serveur")
+        return Err("invalid notification frame from the server")
     }
     val pid = wire.readBE32(body, 0L) as Int
     val ch = wire.readCStr(body, 4L, len)?
@@ -55,7 +50,7 @@ pub fun decode(body: Address, len: Long): Result<Notification, String> {
     return Ok(Notification { channel = ch.a, payload = pl.a, pid = pid })
 }
 
-// Rend la prochaine notification (file d'abord), en bloquant si besoin.
+// Returns the next notification (queued ones first), blocking if needed.
 @unsafe
 pub fun waitNotification(c: Address): Result<Notification, String> {
     val queued = wire.dequeue(c)
@@ -70,7 +65,7 @@ pub fun waitNotification(c: Address): Result<Notification, String> {
         if (f.tag == 69) {
             return Err(wire.parseError(f.raw(), f.len)?)
         }
-        // 'S' ParameterStatus, 'N' NoticeResponse... : ignorés
+        // 'S' ParameterStatus, 'N' NoticeResponse...: ignored
     }
-    return Err("bug interne : boucle d'attente")
+    return Err("internal bug: wait loop")
 }

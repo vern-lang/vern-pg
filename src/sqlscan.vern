@@ -1,32 +1,16 @@
-// sqlscan (vern-pg) : analyse lexicale du SQL côté client (pure, sans serveur), pour le
-// pilote vern-pg.
-//
-// - `countParams(sql)` : compte les références $1, $2... qui ne sont PAS dans un
-//   littéral : chaîne '...' (échappement '' = deux apostrophes), identifiant "..."
-//   (échappement ""), commentaire de ligne -- (jusqu'à \n), commentaire de bloc
-//   /* ... */ (NON imbriqué, comme PostgreSQL) ou dollar-quoting $tag$ ... $tag$
-//   (étiquette = lettres, chiffres, _, ne commençant pas par un chiffre ; le délimiteur
-//   fermant est identique à l'ouvrant ; l'étiquette vide $$ est admise). Le nombre TOTAL
-//   de références est comparé à la taille de la liste de paramètres.
-// - `bytesOfHexText(s)` : décode une cellule bytea reçue en texte ("\x" + hexadécimal,
-//   ex. "\xdeadbeef") en `Bytes`.
-//
-// Tout est pur (String / Bytes seulement) : aucune ressource, pas de @unsafe.
-// Bibliothèque interne : son API peut changer ; utiliser `vern_pg`.
+// sqlscan: client-side lexical scan of SQL. Pure (String and Bytes only, no @unsafe).
+// `bytesOfHexText` decodes a bytea cell received as text ("\x" + hex).
+// Internal module: its API may change, use vern_pg instead.
 
-// --- Classes d'octets (codes ASCII) ---
-
-// '0'..'9'
 fun isDigit(c: Int): Bool = c >= 48 && c <= 57
 
-// 'A'..'Z' ou 'a'..'z'
 fun isLetter(c: Int): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 
-// Caractère d'une étiquette de dollar-quoting : lettre, chiffre ou '_' (une étiquette ne
-// commence jamais par un chiffre : un $ suivi d'un chiffre est un paramètre).
+// Dollar-quote tag character: letter, digit or '_'. A tag never starts with a digit: a $
+// followed by a digit is a parameter.
 fun isTagChar(c: Int): Bool = isLetter(c) || isDigit(c) || c == 95
 
-// Le délimiteur `delim` figure-t-il tel quel à la position i de sql ?
+// Does `delim` occur as is at position i of sql?
 fun matchAt(sql: String, i: Int, delim: String): Bool {
     val n = sql.size()
     val d = delim.size()
@@ -43,18 +27,19 @@ fun matchAt(sql: String, i: Int, delim: String): Bool {
     return true
 }
 
-// Compte les références $n du SQL hors littéraux (voir l'en-tête du module) : parcours
-// octet par octet avec un état courant.
+// Counts the $n references outside literals, scanning byte by byte with a state.
+// Skipped: '...' strings ('' is an escaped quote), "..." identifiers (""), -- line
+// comments, /* */ block comments (not nested, as in PostgreSQL) and dollar quotes $tag$
+// ... $tag$ (tag: letters, digits, _, not starting with a digit; $$ is allowed).
 pub fun countParams(sql: String): Int {
-    // États du parcours.
     val NORMAL = 0
-    val IN_SQUOTE = 1        // dans '...'
-    val IN_DQUOTE = 2        // dans "..."
-    val IN_LINE_COMMENT = 3  // dans -- ... (jusqu'à \n)
-    val IN_BLOCK_COMMENT = 4 // dans /* ... */
-    val IN_DOLLAR = 5        // dans $tag$ ... $tag$
+    val IN_SQUOTE = 1        // inside '...'
+    val IN_DQUOTE = 2        // inside "..."
+    val IN_LINE_COMMENT = 3  // inside -- ... (up to \n)
+    val IN_BLOCK_COMMENT = 4 // inside /* ... */
+    val IN_DOLLAR = 5        // inside $tag$ ... $tag$
     var state = NORMAL
-    var delim = ""           // délimiteur courant dans l'état IN_DOLLAR (ex. "$tag$")
+    var delim = ""           // current delimiter in IN_DOLLAR (e.g. "$tag$")
     var count = 0
     val size = sql.size()
     var i = 0
@@ -62,27 +47,27 @@ pub fun countParams(sql: String): Int {
         val c = sql.byteAt(i) as Int
         if (state == NORMAL) {
             if (c == 39) {
-                // ' : début d'un littéral de chaîne
+                // ': start of a string literal
                 state = IN_SQUOTE
                 i += 1
             } else if (c == 34) {
-                // " : début d'un identifiant entre guillemets
+                // ": start of a quoted identifier
                 state = IN_DQUOTE
                 i += 1
             } else if (c == 45 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 45) {
-                // -- : commentaire de ligne
+                // --: line comment
                 state = IN_LINE_COMMENT
                 i += 2
             } else if (c == 47 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 42) {
-                // /* : commentaire de bloc (non imbriqué, comme PostgreSQL)
+                // /*: block comment (not nested, as in PostgreSQL)
                 state = IN_BLOCK_COMMENT
                 i += 2
             } else if (c == 36) {
-                // $ : référence $n ou délimiteur ouvrant $tag$
+                // $: a $n reference, or the opening delimiter $tag$
                 val j = i + 1
                 if (j < size && isDigit(sql.byteAt(j) as Int)) {
-                    // $ suivi d'un chiffre : référence de paramètre ; chaque
-                    // occurrence compte, les chiffres suivants sont sautés.
+                    // $ followed by a digit: a parameter reference. Each occurrence
+                    // counts; its digits are skipped.
                     count += 1
                     var k = j
                     while (k < size && isDigit(sql.byteAt(k) as Int)) {
@@ -90,18 +75,18 @@ pub fun countParams(sql: String): Int {
                     }
                     i = k
                 } else {
-                    // étiquette possible : lettres, chiffres, _ (vide pour $$)
+                    // possible tag: letters, digits, _ (empty for $$)
                     var k = j
                     while (k < size && isTagChar(sql.byteAt(k) as Int)) {
                         k += 1
                     }
                     if (k < size && (sql.byteAt(k) as Int) == 36) {
-                        // $tag$ trouvé : délimiteur ouvrant (étiquette vide $$ admise)
+                        // $tag$ found: opening delimiter (empty tag $$ allowed)
                         delim = sql.substring(i, k + 1)
                         state = IN_DOLLAR
                         i = k + 1
                     } else {
-                        // $ isolé (ex. a$b) : ni paramètre ni délimiteur
+                        // lone $ (e.g. a$b): neither a parameter nor a delimiter
                         i += 1
                     }
                 }
@@ -111,7 +96,7 @@ pub fun countParams(sql: String): Int {
         } else if (state == IN_SQUOTE) {
             if (c == 39) {
                 if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 39) {
-                    i += 2   // '' : apostrophe échappée, on reste dans la chaîne
+                    i += 2   // '': escaped quote, still inside the string
                 } else {
                     state = NORMAL
                     i += 1
@@ -122,7 +107,7 @@ pub fun countParams(sql: String): Int {
         } else if (state == IN_DQUOTE) {
             if (c == 34) {
                 if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 34) {
-                    i += 2   // "" : guillemet échappé, on reste dans l'identifiant
+                    i += 2   // "": escaped quote, still inside the identifier
                 } else {
                     state = NORMAL
                     i += 1
@@ -132,18 +117,18 @@ pub fun countParams(sql: String): Int {
             }
         } else if (state == IN_LINE_COMMENT) {
             if (c == 10) {
-                state = NORMAL   // \n : fin du commentaire de ligne
+                state = NORMAL   // \n: end of the line comment
             }
             i += 1
         } else if (state == IN_BLOCK_COMMENT) {
             if (c == 42 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 47) {
-                state = NORMAL   // */ : fin du commentaire de bloc
+                state = NORMAL   // */: end of the block comment
                 i += 2
             } else {
                 i += 1
             }
         } else {
-            // IN_DOLLAR : recherche du délimiteur fermant identique
+            // IN_DOLLAR: look for the identical closing delimiter
             if (matchAt(sql, i, delim)) {
                 state = NORMAL
                 i += delim.size()
@@ -155,11 +140,11 @@ pub fun countParams(sql: String): Int {
     return count
 }
 
-// Décode une cellule bytea reçue en texte : "\x" + hexadécimal (ex. "\xdeadbeef").
-// Tout autre format rend une erreur.
+// Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"). Any other
+// format is an error.
 pub fun bytesOfHexText(s: String): Result<Bytes, String> {
     if (!s.startsWith("\\x")) {
-        return Err("format bytea inattendu (attendu \\x...)")
+        return Err("unexpected bytea format (expected \\x...)")
     }
     return Bytes.fromHex(s.substring(2, s.size()))
 }

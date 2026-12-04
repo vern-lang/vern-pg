@@ -1,6 +1,5 @@
-// Tests de wire sans serveur : écriture (`bytes.ByteBuilder`, aides de trame) et
-// relecture des entiers gros-boutistes et des textes, lectures bornées par la longueur
-// du corps, ErrorResponse.
+// wire tests, no server: writing (bytes.ByteBuilder, frame helpers), reading big-endian
+// integers and texts, reads bounded by the body length, ErrorResponse.
 import testing
 import bytes
 import wire
@@ -13,7 +12,7 @@ import wire
     b.appendBE16(258)
     wire.appendCStr(b, "select")
     b.append(7u8)
-    testing.assertEquals(b.size(), 21, "longueur écrite")
+    testing.assertEquals(b.size(), 21, "written length")
     val t = b.rawData()
     testing.assertEquals(wire.readBE16(t, 5L), 2)
     testing.assertEquals(wire.readBE32(t, 7L), 16909060L)
@@ -25,7 +24,7 @@ import wire
 }
 
 @test fun frames() {
-    // deux trames à la suite : 'Q' "SELECT 1", puis Sync ('S', corps vide)
+    // two frames in a row: 'Q' "SELECT 1", then Sync ('S', empty body)
     var b = bytes.builder()
     val q = wire.beginFrame(b, 81)
     wire.appendCStr(b, "SELECT 1")
@@ -39,18 +38,18 @@ import wire
     var b = bytes.builder()
     b.appendBE32(-1)
     b.appendBE32(3)
-    testing.assertEquals(wire.readBE32(b.rawData(), 0L), -1L, "NULL de DataRow")
+    testing.assertEquals(wire.readBE32(b.rawData(), 0L), -1L, "NULL in DataRow")
     testing.assertEquals(wire.readBE32(b.rawData(), 4L), 3L)
 }
 
 @test @unsafe fun boundedText() {
-    // "abc" sans zéro final dans un corps de 3 octets : Err, pas de lecture au-delà
+    // "abc" without a final zero in a 3-byte body: Err, no read beyond it
     var b = bytes.builder()
     wire.appendCStr(b, "abc")
     val p = b.rawData()
-    testing.assertErr(wire.readCStr(p, 0L, 3L), "zéro hors du corps")
+    testing.assertErr(wire.readCStr(p, 0L, 3L), "zero outside the body")
     testing.assertOk(wire.readCStr(p, 0L, 4L))
-    testing.assertErr(wire.readCStr(p, 4L, 4L), "corps épuisé")
+    testing.assertErr(wire.readCStr(p, 4L, 4L), "body exhausted")
 }
 
 fun errorBody(withCode: Bool): bytes.ByteBuilder {
@@ -58,7 +57,7 @@ fun errorBody(withCode: Bool): bytes.ByteBuilder {
     b.append(83u8)
     wire.appendCStr(b, "ERROR")
     b.append(77u8)
-    wire.appendCStr(b, "colonne inconnue")
+    wire.appendCStr(b, "unknown column")
     if (withCode) {
         b.append(67u8)
         wire.appendCStr(b, "42703")
@@ -69,9 +68,9 @@ fun errorBody(withCode: Bool): bytes.ByteBuilder {
 
 @test @unsafe fun errorResponse(): Result<Unit, String> {
     val e = errorBody(true)
-    testing.assertEquals(wire.parseError(e.rawData(), e.size() as Long)?, "colonne inconnue (code 42703)")
+    testing.assertEquals(wire.parseError(e.rawData(), e.size() as Long)?, "unknown column (code 42703)")
     val e2 = errorBody(false)
-    testing.assertEquals(wire.parseError(e2.rawData(), e2.size() as Long)?, "colonne inconnue")
-    // Corps tronqué au milieu du message : Err
+    testing.assertEquals(wire.parseError(e2.rawData(), e2.size() as Long)?, "unknown column")
+    // Body truncated in the middle of the message: Err
     testing.assertErr(wire.parseError(e.rawData(), 12L))
 }
