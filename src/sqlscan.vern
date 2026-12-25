@@ -2,6 +2,8 @@
 // `bytesOfHexText` decodes a bytea cell received as text ("\x" + hex).
 // Internal module: its API may change, use vern_pg instead.
 
+import bytes
+
 fun isDigit(c: Int): Bool = c >= 48 && c <= 57
 
 fun isLetter(c: Int): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
@@ -10,16 +12,14 @@ fun isLetter(c: Int): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 // followed by a digit is a parameter.
 fun isTagChar(c: Int): Bool = isLetter(c) || isDigit(c) || c == 95
 
-// Does `delim` occur as is at position i of sql?
-fun matchAt(sql: String, i: Int, delim: String): Bool {
-    val n = sql.size()
-    val d = delim.size()
-    if (i + d > n) {
+// Does sql[start..start+len] occur at position i of sql? (Zero allocation.)
+fun matchSliceAt(sql: String, i: Int, start: Int, len: Int): Bool {
+    if (i + len > sql.size()) {
         return false
     }
     var k = 0
-    while (k < d) {
-        if (sql.byteAt(i + k) != delim.byteAt(k)) {
+    while (k < len) {
+        if (sql.byteAt(i + k) != sql.byteAt(start + k)) {
             return false
         }
         k += 1
@@ -27,124 +27,136 @@ fun matchAt(sql: String, i: Int, delim: String): Bool {
     return true
 }
 
-// Counts the $n references outside literals, scanning byte by byte with a state.
+// Counts the $n references outside literals using tight inner loops (zero allocation).
 // Skipped: '...' strings ('' is an escaped quote), "..." identifiers (""), -- line
 // comments, /* */ block comments (not nested, as in PostgreSQL) and dollar quotes $tag$
 // ... $tag$ (tag: letters, digits, _, not starting with a digit; $$ is allowed).
 pub fun countParams(sql: String): Int {
-    val NORMAL = 0
-    val IN_SQUOTE = 1        // inside '...'
-    val IN_DQUOTE = 2        // inside "..."
-    val IN_LINE_COMMENT = 3  // inside -- ... (up to \n)
-    val IN_BLOCK_COMMENT = 4 // inside /* ... */
-    val IN_DOLLAR = 5        // inside $tag$ ... $tag$
-    var state = NORMAL
-    var delim = ""           // current delimiter in IN_DOLLAR (e.g. "$tag$")
     var count = 0
     val size = sql.size()
     var i = 0
     while (i < size) {
         val c = sql.byteAt(i) as Int
-        if (state == NORMAL) {
-            if (c == 39) {
-                // ': start of a string literal
-                state = IN_SQUOTE
-                i += 1
-            } else if (c == 34) {
-                // ": start of a quoted identifier
-                state = IN_DQUOTE
-                i += 1
-            } else if (c == 45 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 45) {
-                // --: line comment
-                state = IN_LINE_COMMENT
-                i += 2
-            } else if (c == 47 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 42) {
-                // /*: block comment (not nested, as in PostgreSQL)
-                state = IN_BLOCK_COMMENT
-                i += 2
-            } else if (c == 36) {
-                // $: a $n reference, or the opening delimiter $tag$
-                val j = i + 1
-                if (j < size && isDigit(sql.byteAt(j) as Int)) {
-                    // $ followed by a digit: a parameter reference. Each occurrence
-                    // counts; its digits are skipped.
-                    count += 1
-                    var k = j
-                    while (k < size && isDigit(sql.byteAt(k) as Int)) {
-                        k += 1
-                    }
-                    i = k
-                } else {
-                    // possible tag: letters, digits, _ (empty for $$)
-                    var k = j
-                    while (k < size && isTagChar(sql.byteAt(k) as Int)) {
-                        k += 1
-                    }
-                    if (k < size && (sql.byteAt(k) as Int) == 36) {
-                        // $tag$ found: opening delimiter (empty tag $$ allowed)
-                        delim = sql.substring(i, k + 1)
-                        state = IN_DOLLAR
-                        i = k + 1
+        if (c == 39) {
+            // ': string literal ('' is escaped)
+            i += 1
+            while (i < size) {
+                if ((sql.byteAt(i) as Int) == 39) {
+                    if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 39) {
+                        i += 2
                     } else {
-                        // lone $ (e.g. a$b): neither a parameter nor a delimiter
+                        i += 1
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        } else if (c == 34) {
+            // ": quoted identifier ("" is escaped)
+            i += 1
+            while (i < size) {
+                if ((sql.byteAt(i) as Int) == 34) {
+                    if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 34) {
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        } else if (c == 45 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 45) {
+            // --: line comment up to \n
+            i += 2
+            while (i < size && (sql.byteAt(i) as Int) != 10) {
+                i += 1
+            }
+            if (i < size) {
+                i += 1
+            }
+        } else if (c == 47 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 42) {
+            // /*: block comment (not nested, as in PostgreSQL)
+            i += 2
+            while (i < size) {
+                if ((sql.byteAt(i) as Int) == 42 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 47) {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+        } else if (c == 36) {
+            val j = i + 1
+            if (j < size && isDigit(sql.byteAt(j) as Int)) {
+                count += 1
+                var k = j + 1
+                while (k < size && isDigit(sql.byteAt(k) as Int)) {
+                    k += 1
+                }
+                i = k
+            } else {
+                var k = j
+                while (k < size && isTagChar(sql.byteAt(k) as Int)) {
+                    k += 1
+                }
+                if (k < size && (sql.byteAt(k) as Int) == 36) {
+                    val dStart = i
+                    val dLen = k + 1 - i
+                    i = k + 1
+                    while (i < size) {
+                        if ((sql.byteAt(i) as Int) == 36 && matchSliceAt(sql, i, dStart, dLen)) {
+                            i += dLen
+                            break
+                        }
                         i += 1
                     }
-                }
-            } else {
-                i += 1
-            }
-        } else if (state == IN_SQUOTE) {
-            if (c == 39) {
-                if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 39) {
-                    i += 2   // '': escaped quote, still inside the string
                 } else {
-                    state = NORMAL
                     i += 1
                 }
-            } else {
-                i += 1
-            }
-        } else if (state == IN_DQUOTE) {
-            if (c == 34) {
-                if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 34) {
-                    i += 2   // "": escaped quote, still inside the identifier
-                } else {
-                    state = NORMAL
-                    i += 1
-                }
-            } else {
-                i += 1
-            }
-        } else if (state == IN_LINE_COMMENT) {
-            if (c == 10) {
-                state = NORMAL   // \n: end of the line comment
-            }
-            i += 1
-        } else if (state == IN_BLOCK_COMMENT) {
-            if (c == 42 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 47) {
-                state = NORMAL   // */: end of the block comment
-                i += 2
-            } else {
-                i += 1
             }
         } else {
-            // IN_DOLLAR: look for the identical closing delimiter
-            if (matchAt(sql, i, delim)) {
-                state = NORMAL
-                i += delim.size()
-            } else {
-                i += 1
-            }
+            i += 1
         }
     }
     return count
 }
 
-// Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"). Any other
-// format is an error.
+fun hexNibble(c: Int): Int {
+    if (c >= 48 && c <= 57) {
+        return c - 48
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87
+    }
+    if (c >= 65 && c <= 70) {
+        return c - 55
+    }
+    return -1
+}
+
+// Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"), without
+// allocating an intermediate substring.
 pub fun bytesOfHexText(s: String): Bytes ! String {
-    if (!s.startsWith("\\x")) {
+    val n = s.size()
+    if (n < 2 || (s.byteAt(0) as Int) != 92 || (s.byteAt(1) as Int) != 120) {
         fail "unexpected bytea format (expected \\x...)"
     }
-    return Bytes.fromHex(s.substring(2, s.size()))?
+    val hexLen = n - 2
+    if (hexLen % 2 != 0) {
+        fail "invalid bytea hex length"
+    }
+    val outLen = hexLen / 2
+    var out = bytes.builder(outLen)
+    var i = 2
+    while (i < n) {
+        val hi = hexNibble(s.byteAt(i) as Int)
+        val lo = hexNibble(s.byteAt(i + 1) as Int)
+        if (hi < 0 || lo < 0) {
+            fail "invalid bytea hex digit"
+        }
+        out.append(((hi * 16) + lo) as UByte)
+        i += 2
+    }
+    return unsafe { out.take() }
 }

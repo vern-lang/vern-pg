@@ -1,0 +1,153 @@
+// End-to-end TCP benchmark app for vern-pg using the real PostgreSQL v3 protocol.
+// Runs a loopback PG v3 server in a background task by default (zero external deps).
+// Run: VERN_LIB=/home/brandon/Documents/vern-repositories/vern-pg/src vern run bench/bench_pg_app.vern
+import net
+import net.socket
+import bytes
+import wire
+import vern_pg as pg
+
+unsafe fun sendBytes(st: Address, b: bytes.ByteBuilder): Unit {
+    socket.plainSend(st, b.rawData(), b.size() as Long).catch { _ -> }
+}
+
+unsafe fun readExact(st: Address, n: Long): Bool {
+    if (n <= 0L) {
+        return true
+    }
+    var b = bytes.builder(n as Int)
+    b.resize(n as Int)
+    var got = 0L
+    while (got < n) {
+        val k = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got).orElse(0L)
+        if (k <= 0L) {
+            return false
+        }
+        got += k
+    }
+    return true
+}
+
+unsafe fun readClientTag(st: Address): Int {
+    var hdr = bytes.builder(5)
+    hdr.resize(5)
+    var got = 0L
+    while (got < 5L) {
+        val k = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got).orElse(0L)
+        if (k <= 0L) {
+            return -1
+        }
+        got += k
+    }
+    val tag = hdr.byteAt(0) as Int
+    val total = wire.readBE32(hdr.rawData(), 1L)
+    if (total < 4L || !readExact(st, total - 4L)) {
+        return -1
+    }
+    return tag
+}
+
+unsafe fun fakePgServer(own l: net.TcpListener): Unit {
+    val st = net.intoRaw(own l.accept().orPanic("accept"))
+    // StartupMessage: length(4) + rest
+    var hdr = bytes.builder(4)
+    hdr.resize(4)
+    val k0 = socket.plainRecv(st, hdr.rawDataMut(), 4L).orElse(0L)
+    val slen = wire.readBE32(hdr.rawData(), 0L)
+    if (k0 == 4L && slen >= 8L && readExact(st, slen - 4L)) {
+        // Pre-built AuthOk + ReadyForQuery('I')
+        var init = bytes.builder(32)
+        val a0 = wire.beginFrame(init, 82) // 'R' AuthenticationOk
+        init.appendBE32(0)
+        wire.endFrame(init, a0)
+        val r0 = wire.beginFrame(init, 90) // 'Z' ReadyForQuery('I')
+        init.append(73u8)
+        wire.endFrame(init, r0)
+        sendBytes(st, init)
+
+        // Pre-built RowDescription(id, name) + 1 DataRow("42", "Alice") + CommandComplete + ReadyForQuery
+        var reply = bytes.builder(128)
+        val d0 = wire.beginFrame(reply, 84) // 'T' RowDescription
+        reply.appendBE16(2)
+        wire.appendCStr(reply, "id")
+        reply.appendBE32(0)
+        reply.appendBE16(0)
+        reply.appendBE32(23)
+        reply.appendBE16(4)
+        reply.appendBE32(-1)
+        reply.appendBE16(0)
+        wire.appendCStr(reply, "name")
+        reply.appendBE32(0)
+        reply.appendBE16(0)
+        reply.appendBE32(25)
+        reply.appendBE16(-1)
+        reply.appendBE32(-1)
+        reply.appendBE16(0)
+        wire.endFrame(reply, d0)
+
+        val dr = wire.beginFrame(reply, 68) // 'D' DataRow
+        reply.appendBE16(2)
+        reply.appendBE32(2)
+        reply.appendText("42")
+        reply.appendBE32(5)
+        reply.appendText("Alice")
+        wire.endFrame(reply, dr)
+
+        val cc = wire.beginFrame(reply, 67) // 'C' CommandComplete
+        wire.appendCStr(reply, "SELECT 1")
+        wire.endFrame(reply, cc)
+
+        val rfq = wire.beginFrame(reply, 90) // 'Z' ReadyForQuery('I')
+        reply.append(73u8)
+        wire.endFrame(reply, rfq)
+
+        while (readClientTag(st) == 81) { // 'Q' Simple Query
+            sendBytes(st, reply)
+        }
+    }
+    socket.stateClose(st).catch { _ -> }
+    net.closeListener(own l).catch { _ -> }
+}
+
+unsafe fun runBench(port: Int, iters: Int): Unit ! String {
+    val url = "host=127.0.0.1 port=${port} dbname=bench user=bench sslmode=disable"
+    val db = pg.connect(url)?
+
+    // 1. db.read (flat Table representation: lowest allocation overhead)
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val tbl = db.read("SELECT id, name FROM users WHERE id = 42")?
+        acc += tbl.rowCount
+        i += 1
+    }
+    val readMs = Time.now().minus(t0).millis()
+    val readQps = if (readMs > 0L) { ((iters as Double) * 1000.0) / (readMs as Double) } else { 0.0 }
+    val readUs = ((readMs as Double) * 1000.0) / (iters as Double)
+    println("[vern-pg TCP] db.read:  ${iters} queries in ${readMs} ms (${readUs} us/q, ${readQps} q/s, rows=${acc})")
+
+    // 2. db.query (List<Row> representation: copies column names per row)
+    var acc2 = 0
+    val t1 = Time.now()
+    var j = 0
+    while (j < iters) {
+        val rows = db.query("SELECT id, name FROM users WHERE id = 42")?
+        acc2 += rows.size()
+        j += 1
+    }
+    val queryMs = Time.now().minus(t1).millis()
+    val queryQps = if (queryMs > 0L) { ((iters as Double) * 1000.0) / (queryMs as Double) } else { 0.0 }
+    val queryUs = ((queryMs as Double) * 1000.0) / (iters as Double)
+    println("[vern-pg TCP] db.query: ${iters} queries in ${queryMs} ms (${queryUs} us/q, ${queryQps} q/s, rows=${acc2})")
+}
+
+fun main(): Unit {
+    unsafe {
+        val l = net.listen("127.0.0.1", 0).orPanic("listen")
+        val port = l.port()
+        val srv = spawn { fakePgServer(own l) }
+        runBench(port, 20000).orPanic("bench failed")
+        srv.await()
+    }
+}
