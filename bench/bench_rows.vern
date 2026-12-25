@@ -1,0 +1,161 @@
+// Multi-row TCP benchmark: db.query vs db.read vs db.readInto (reusable Table buffer).
+// 1000 queries x 100 rows = 100,000 rows decoded over a real loopback PG v3 socket.
+// Run: VERN_LIB=/home/brandon/Documents/vern-repositories/vern-pg/src vern run bench/bench_rows.vern
+import net
+import net.socket
+import bytes
+import wire
+import vern_pg as pg
+
+unsafe fun sendBytes(st: Address, b: bytes.ByteBuilder): Unit {
+    socket.plainSend(st, b.rawData(), b.size() as Long).catch { _ -> }
+}
+
+unsafe fun readExact(st: Address, n: Long): Bool {
+    if (n <= 0L) {
+        return true
+    }
+    var b = bytes.builder(n as Int)
+    b.resize(n as Int)
+    var got = 0L
+    while (got < n) {
+        val k = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got).orElse(0L)
+        if (k <= 0L) {
+            return false
+        }
+        got += k
+    }
+    return true
+}
+
+unsafe fun readClientTag(st: Address): Int {
+    var hdr = bytes.builder(5)
+    hdr.resize(5)
+    var got = 0L
+    while (got < 5L) {
+        val k = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got).orElse(0L)
+        if (k <= 0L) {
+            return -1
+        }
+        got += k
+    }
+    val tag = hdr.byteAt(0) as Int
+    val total = wire.readBE32(hdr.rawData(), 1L)
+    if (total < 4L || !readExact(st, total - 4L)) {
+        return -1
+    }
+    return tag
+}
+
+unsafe fun fakePgServer(own l: net.TcpListener, rowsPerQuery: Int): Unit {
+    val st = net.intoRaw(own l.accept().orPanic("accept"))
+    var hdr = bytes.builder(4)
+    hdr.resize(4)
+    val k0 = socket.plainRecv(st, hdr.rawDataMut(), 4L).orElse(0L)
+    val slen = wire.readBE32(hdr.rawData(), 0L)
+    if (k0 == 4L && slen >= 8L && readExact(st, slen - 4L)) {
+        var init = bytes.builder(32)
+        val a0 = wire.beginFrame(init, 82)
+        init.appendBE32(0)
+        wire.endFrame(init, a0)
+        val r0 = wire.beginFrame(init, 90)
+        init.append(73u8)
+        wire.endFrame(init, r0)
+        sendBytes(st, init)
+
+        var reply = bytes.builder(rowsPerQuery * 32 + 128)
+        val d0 = wire.beginFrame(reply, 84) // RowDescription(id, name, email)
+        reply.appendBE16(3)
+        for (col in listOf("id", "name", "email")) {
+            wire.appendCStr(reply, col)
+            reply.appendBE32(0)
+            reply.appendBE16(0)
+            reply.appendBE32(25)
+            reply.appendBE16(-1)
+            reply.appendBE32(-1)
+            reply.appendBE16(0)
+        }
+        wire.endFrame(reply, d0)
+
+        var r = 0
+        while (r < rowsPerQuery) {
+            val dr = wire.beginFrame(reply, 68)
+            reply.appendBE16(3)
+            val idText = r.toString()
+            reply.appendBE32(idText.size())
+            reply.appendText(idText)
+            reply.appendBE32(5)
+            reply.appendText("Alice")
+            reply.appendBE32(17)
+            reply.appendText("alice@example.org")
+            wire.endFrame(reply, dr)
+            r += 1
+        }
+
+        val cc = wire.beginFrame(reply, 67)
+        wire.appendCStr(reply, "SELECT ${rowsPerQuery}")
+        wire.endFrame(reply, cc)
+
+        val rfq = wire.beginFrame(reply, 90)
+        reply.append(73u8)
+        wire.endFrame(reply, rfq)
+
+        while (readClientTag(st) == 81) {
+            sendBytes(st, reply)
+        }
+    }
+    socket.stateClose(st).catch { _ -> }
+    net.closeListener(own l).catch { _ -> }
+}
+
+unsafe fun runBench(port: Int, iters: Int): Unit ! String {
+    val url = "host=127.0.0.1 port=${port} dbname=bench user=bench sslmode=disable"
+    val db = pg.connect(url)?
+
+    // 1. db.query (List<Row> with 3 lists per row)
+    var acc1 = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val rows = db.query("SELECT id, name, email FROM users LIMIT 100")?
+        acc1 += rows.size()
+        i += 1
+    }
+    val ms1 = Time.now().minus(t0).millis()
+    println("[100 rows/q] db.query:    ${iters} q (${acc1} rows) in ${ms1} ms")
+
+    // 2. db.read (flat Table, new lists per query)
+    var acc2 = 0
+    val t1 = Time.now()
+    var j = 0
+    while (j < iters) {
+        val tbl = db.read("SELECT id, name, email FROM users LIMIT 100")?
+        acc2 += tbl.rowCount
+        j += 1
+    }
+    val ms2 = Time.now().minus(t1).millis()
+    println("[100 rows/q] db.read:     ${iters} q (${acc2} rows) in ${ms2} ms")
+
+    // 3. db.readInto (flat Table, reused lists across queries)
+    var buf = pg.Table.empty()
+    var acc3 = 0
+    val t2 = Time.now()
+    var k = 0
+    while (k < iters) {
+        db.readInto("SELECT id, name, email FROM users LIMIT 100", buf)?
+        acc3 += buf.rowCount
+        k += 1
+    }
+    val ms3 = Time.now().minus(t2).millis()
+    println("[100 rows/q] db.readInto: ${iters} q (${acc3} rows) in ${ms3} ms")
+}
+
+fun main(): Unit {
+    unsafe {
+        val l = net.listen("127.0.0.1", 0).orPanic("listen")
+        val port = l.port()
+        val srv = spawn { fakePgServer(own l, 100) }
+        runBench(port, 1000).orPanic("bench failed")
+        srv.await()
+    }
+}

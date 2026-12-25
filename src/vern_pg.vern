@@ -73,10 +73,24 @@ pub fun Row.getBytes(i: Int): Bytes ! String = sqlscan.bytesOfHexText(values.get
 // Whole result read at once: names stored once, values and NULL flags flat
 // (row by row). Cheaper than query for many rows.
 pub struct Table {
-    pub val columns: List<String>
-    pub val values: List<String>    // cell (i, j) at i * columnCount + j; NULL -> ""
-    pub val nulls: List<Bool>
-    pub val rowCount: Int
+    pub var columns: List<String>
+    pub var values: List<String>    // cell (i, j) at i * columnCount + j; NULL -> ""
+    pub var nulls: List<Bool>
+    pub var rowCount: Int
+}
+
+pub static fun Table.empty(): Table = Table {
+    columns = mutableListOf<String>(),
+    values = mutableListOf<String>(),
+    nulls = mutableListOf<Bool>(),
+    rowCount = 0
+}
+
+pub fun mut Table.clear(): Unit {
+    columns.clear()
+    values.clear()
+    nulls.clear()
+    rowCount = 0
 }
 
 pub fun Table.columnCount(): Int = columns.size()
@@ -198,6 +212,13 @@ pub unsafe fun Connection.read(sql: String): Table ! String {
     return readOn(this.heap, sql)?
 }
 
+// Reuses [out]'s existing lists (zero List allocation across repeated queries).
+pub unsafe fun Connection.readInto(sql: String, mut out: Table): Unit ! String {
+    out.clear()
+    val r = query.runSimple(this.heap, sql, out.columns, out.values, out.nulls)?
+    out.rowCount = r.rows
+}
+
 pub unsafe fun Connection.read(sql: String, params: List<String?>): Table ! String {
     return readParams(this.heap, sql, params)?
 }
@@ -277,6 +298,13 @@ pub unsafe fun Transaction.query(sql: String, params: List<String?>): List<Row> 
 
 pub unsafe fun Transaction.read(sql: String): Table ! String {
     return readOn(this.heap, sql)?
+}
+
+// Reuses [out]'s existing lists (zero List allocation across repeated queries).
+pub unsafe fun Transaction.readInto(sql: String, mut out: Table): Unit ! String {
+    out.clear()
+    val r = query.runSimple(this.heap, sql, out.columns, out.values, out.nulls)?
+    out.rowCount = r.rows
 }
 
 pub unsafe fun Transaction.read(sql: String, params: List<String?>): Table ! String {
