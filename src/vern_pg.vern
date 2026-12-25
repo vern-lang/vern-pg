@@ -223,6 +223,12 @@ pub unsafe fun Connection.read(sql: String, params: List<String?>): Table ! Stri
     return readParams(this.heap, sql, params)?
 }
 
+// Streams each row into a single reused buffer without retaining the full result in RAM.
+pub unsafe fun Connection.forEachRow(sql: String, onRow: (List<String>, List<Bool>) -> Unit): Int ! String {
+    val r = query.eachSimple(this.heap, sql, onRow)?
+    return r.rows
+}
+
 // Named statement parsed once on the server, then run by execPrepared / readPrepared.
 pub unsafe fun Connection.prepare(name: String, sql: String): Unit ! String {
     query.prepare(this.heap, name, sql)?
@@ -309,6 +315,12 @@ pub unsafe fun Transaction.readInto(sql: String, mut out: Table): Unit ! String 
 
 pub unsafe fun Transaction.read(sql: String, params: List<String?>): Table ! String {
     return readParams(this.heap, sql, params)?
+}
+
+// Streams each row into a single reused buffer without retaining the full result in RAM.
+pub unsafe fun Transaction.forEachRow(sql: String, onRow: (List<String>, List<Bool>) -> Unit): Int ! String {
+    val r = query.eachSimple(this.heap, sql, onRow)?
+    return r.rows
 }
 
 pub unsafe fun Transaction.execPrepared(name: String, params: List<String?>): Unit ! String {

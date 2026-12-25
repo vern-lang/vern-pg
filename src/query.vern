@@ -206,6 +206,73 @@ pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: Lis
     return Raw { rows = rows, status = status }
 }
 
+// Simple protocol ('Q'), streaming one row at a time into reusable [values]/[nulls] lists.
+// Calls [onRow](rowValues, rowNulls) for each DataRow without retaining all rows in RAM.
+pub unsafe fun eachSimple(c: Address, sql: String, onRow: (List<String>, List<Bool>) -> Unit): Raw ! String {
+    wire.sendSimple(c, sql)?
+    var values = mutableListOf<String>()
+    var nulls = mutableListOf<Bool>()
+    var rows = 0
+    var status = ""
+    var failed = false
+    var failure = ""
+    var done = false
+    while (!done) {
+        val f = wire.readFrame(c)?
+        val tag = f.tag
+        val body = f.raw()
+        val len = f.len
+        if (tag == 68) {
+            // 'D' DataRow
+            if (len < 2L) {
+                fail corrupt("DataRow")
+            }
+            val nc = wire.readBE16(body, 0L)
+            values.clear()
+            nulls.clear()
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                if (cur + 4L > len) {
+                    fail corrupt("DataRow")
+                }
+                val l = wire.readBE32(body, cur)
+                cur += 4L
+                if (l < 0L) {
+                    values.add("")
+                    nulls.add(true)
+                } else {
+                    if (cur + l > len) {
+                        fail corrupt("DataRow")
+                    }
+                    values.add(wire.stringFrom(Memory.offset(body, cur), l))
+                    nulls.add(false)
+                    cur += l
+                }
+                j += 1
+            }
+            onRow(values, nulls)
+            rows += 1
+        } else if (tag == 67) {
+            val tagText = wire.readCStr(body, 0L, len)?
+            status = tagText.a
+        } else if (tag == 69) {
+            if (!failed) {
+                failure = wire.parseError(body, len)?
+                failed = true
+            }
+        } else if (tag == 90) {
+            done = true
+        } else if (tag == 71) {
+            copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
+        }
+    }
+    if (failed) {
+        fail failure
+    }
+    return Raw { rows = rows, status = status }
+}
+
 // CopyFail ('f') with a message: the server aborts the COPY FROM STDIN in progress.
 pub unsafe fun copyFail(c: Address, why: String): Unit ! String {
     var b = bytes.builder(why.size() + 6)

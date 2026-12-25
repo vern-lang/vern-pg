@@ -147,7 +147,20 @@ unsafe fun runBench(port: Int, iters: Int): Unit ! String {
         k += 1
     }
     val ms3 = Time.now().minus(t2).millis()
-    println("[100 rows/q] db.readInto: ${iters} q (${acc3} rows) in ${ms3} ms")
+    println("[100 rows/q] db.readInto:   ${iters} q (${acc3} rows) in ${ms3} ms")
+
+    // 4. db.forEachRow (streaming, single reused row buffer)
+    var acc4 = 0
+    val t3 = Time.now()
+    var m = 0
+    while (m < iters) {
+        acc4 += db.forEachRow("SELECT id, name, email FROM users LIMIT 100", { vals, nulls ->
+            if (vals.size() == 3) { }
+        })?
+        m += 1
+    }
+    val ms4 = Time.now().minus(t3).millis()
+    println("[100 rows/q] db.forEachRow: ${iters} q (${acc4} rows) in ${ms4} ms")
 }
 
 fun main(): Unit {
