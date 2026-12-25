@@ -13,9 +13,10 @@ import bytes
 // [32] read position (Long)                    [40] TLS (Int: 1 = TLS session)
 // [44] transaction status (Int: 'I', 'T', 'E'; 0 before the first 'Z')
 // [48] notification queue (Address, 0 = empty) [56] its length [64] its capacity
+// [72] reusable write buffer (Address)         [80] write buffer capacity (Long)
 
 pub unsafe fun newConn(st: Address, useTls: Bool): Address {
-    val c = Memory.alloc(72L)
+    val c = Memory.alloc(88L)
     Memory.write<Address>(c, 0L, own st)
     Memory.write<Address>(c, 8L, own Memory.alloc(65536L))
     Memory.write<Long>(c, 16L, own 65536L)
@@ -26,6 +27,8 @@ pub unsafe fun newConn(st: Address, useTls: Bool): Address {
     Memory.write<Address>(c, 48L, own Memory.nullAddress())
     Memory.write<Long>(c, 56L, own 0L)
     Memory.write<Long>(c, 64L, own 0L)
+    Memory.write<Address>(c, 72L, own Memory.alloc(4096L))
+    Memory.write<Long>(c, 80L, own 4096L)
     return c
 }
 
@@ -52,6 +55,7 @@ pub unsafe fun close(c: Address): Unit {
         socket.stateClose(st).catch { _ -> }
     }
     Memory.free(Memory.read<Address>(c, 8L))
+    Memory.free(Memory.read<Address>(c, 72L))
     val q = Memory.read<Address>(c, 48L)
     if (!q.isNull()) {
         Memory.free(q)
@@ -109,12 +113,26 @@ pub unsafe fun send(c: Address, b: bytes.ByteBuilder): Unit ! String = sendAll(c
 // Raw write into the notification queue (block managed by `enqueue`, capacity already
 // checked): big-endian 32-bit integer at byte [n], then [m] bytes of [src].
 unsafe fun putBE32(buf: Address, n: Long, v: Long): Long {
-    var i = 0
-    while (i < 4) {
-        Memory.write<UByte>(buf, n + (i as Long), own ((v shr (8 * (3 - i))) and 255L) as UByte)
-        i += 1
-    }
+    Memory.write<UByte>(buf, n, own ((v shr 24) and 255L) as UByte)
+    Memory.write<UByte>(buf, n + 1L, own ((v shr 16) and 255L) as UByte)
+    Memory.write<UByte>(buf, n + 2L, own ((v shr 8) and 255L) as UByte)
+    Memory.write<UByte>(buf, n + 3L, own (v and 255L) as UByte)
     return n + 4L
+}
+
+unsafe fun writeBufFor(c: Address, needed: Long): Address {
+    var wcap = Memory.read<Long>(c, 80L)
+    var wbuf = Memory.read<Address>(c, 72L)
+    if (needed > wcap) {
+        var newCap = wcap * 2L
+        while (newCap < needed) {
+            newCap = newCap * 2L
+        }
+        wbuf = Memory.realloc(wbuf, newCap)
+        Memory.write<Address>(c, 72L, own wbuf)
+        Memory.write<Long>(c, 80L, own newCap)
+    }
+    return wbuf
 }
 
 unsafe fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
@@ -123,13 +141,16 @@ unsafe fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
     }
 }
 
-// Simple query ('Q' + text + zero), sent in one call.
+// Simple query ('Q' + text + zero), sent in one call using the reusable write buffer.
 pub unsafe fun sendSimple(c: Address, sql: String): Unit ! String {
-    var b = bytes.builder(sql.size() + 6)
-    val at = beginFrame(b, 81)
-    appendCStr(b, sql)
-    endFrame(b, at)
-    return send(c, b)?
+    val slen = sql.size() as Long
+    val total = slen + 6L
+    val buf = writeBufFor(c, total)
+    Memory.write<UByte>(buf, 0L, own 81u8)
+    val _at = putBE32(buf, 1L, slen + 5L)
+    putRaw(buf, 5L, sql.rawData(), slen)
+    Memory.write<UByte>(buf, 5L + slen, own 0u8)
+    sendAll(c, buf, total)?
 }
 
 // Frame read from the buffer. The body is a borrow (nothing to free), valid until the
