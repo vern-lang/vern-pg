@@ -4,7 +4,7 @@ import testing
 import bytes
 import wire
 
-@test @unsafe fun roundTrip(): Result<Unit, String> {
+@test unsafe fun roundTrip(): Unit ! String {
     var b = bytes.builder()
     b.resize(5)
     b.appendBE16(2)
@@ -34,7 +34,7 @@ import wire
     testing.assertEquals(b.take().hex(), "51" + "0000000d" + "53454c4543542031" + "00" + "53" + "00000004")
 }
 
-@test @unsafe fun negativeLengths() {
+@test unsafe fun negativeLengths() {
     var b = bytes.builder()
     b.appendBE32(-1)
     b.appendBE32(3)
@@ -42,14 +42,14 @@ import wire
     testing.assertEquals(wire.readBE32(b.rawData(), 4L), 3L)
 }
 
-@test @unsafe fun boundedText() {
+@test unsafe fun boundedText() {
     // "abc" without a final zero in a 3-byte body: Err, no read beyond it
     var b = bytes.builder()
     wire.appendCStr(b, "abc")
     val p = b.rawData()
-    testing.assertErr(wire.readCStr(p, 0L, 3L), "zero outside the body")
-    testing.assertOk(wire.readCStr(p, 0L, 4L))
-    testing.assertErr(wire.readCStr(p, 4L, 4L), "body exhausted")
+    testing.assertTrue(wire.readCStr(p, 0L, 3L).errorOrNull() != null, "zero outside the body")
+    wire.readCStr(p, 0L, 4L).orPanic("valid cstr")
+    testing.assertTrue(wire.readCStr(p, 4L, 4L).errorOrNull() != null, "body exhausted")
 }
 
 fun errorBody(withCode: Bool): bytes.ByteBuilder {
@@ -66,11 +66,11 @@ fun errorBody(withCode: Bool): bytes.ByteBuilder {
     return b
 }
 
-@test @unsafe fun errorResponse(): Result<Unit, String> {
+@test unsafe fun errorResponse(): Unit ! String {
     val e = errorBody(true)
     testing.assertEquals(wire.parseError(e.rawData(), e.size() as Long)?, "unknown column (code 42703)")
     val e2 = errorBody(false)
     testing.assertEquals(wire.parseError(e2.rawData(), e2.size() as Long)?, "unknown column")
     // Body truncated in the middle of the message: Err
-    testing.assertErr(wire.parseError(e.rawData(), 12L))
+    testing.assertTrue(wire.parseError(e.rawData(), 12L).errorOrNull() != null, "truncated error")
 }

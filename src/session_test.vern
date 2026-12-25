@@ -25,27 +25,24 @@ import session
 
 @test fun connectionRefused() {
     // Port 1 on the loopback: nothing listens there.
-    val r = pg.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2")
-    testing.assertErr(r)
-    val e = r.error()
-    testing.assertContains(e, "127.0.0.1")
-    testing.assertContains(e, "refused")
-    testing.assertContains(pg.connect("ceci n'est pas une conninfo").error(), "invalid conninfo")
-    testing.assertContains(pg.connect("host=/vern-pg-absent port=5432 user=kern").error(), "/vern-pg-absent/.s.PGSQL.5432")
+    val e = pg.connect("host=127.0.0.1 port=1 dbname=kern user=kern connect_timeout=2").errorOrNull()
+    testing.assertTrue(e != null, "expected error")
+    testing.assertContains(e ?: "", "127.0.0.1")
+    testing.assertContains(e ?: "", "refused")
+    testing.assertContains(pg.connect("ceci n'est pas une conninfo").errorOrNull() ?: "", "invalid conninfo")
+    testing.assertContains(pg.connect("host=/vern-pg-absent port=5432 user=kern").errorOrNull() ?: "", "/vern-pg-absent/.s.PGSQL.5432")
 }
 
 // Fake server. Frames are written into bytes.ByteBuilder values (freed at the end of
 // their scope), and reads go through a buffer grown with `resize`.
 
-@unsafe
-fun readExact(st: Address, n: Long): Bool {
+unsafe fun readExact(st: Address, n: Long): Bool {
     var b = bytes.builder()
     b.resize(n as Int)
     var got = 0L
     var ok = true
     while (ok && got < n) {
-        val r = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got)
-        val k = r.unwrapOr(0L)
+        val k = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got).orElse(0L)
         if (k <= 0L) {
             ok = false
         } else {
@@ -56,15 +53,13 @@ fun readExact(st: Address, n: Long): Bool {
 }
 
 // Reads one client frame (5-byte header, body ignored); -1 if the client is gone.
-@unsafe
-fun clientTag(st: Address): Int {
+unsafe fun clientTag(st: Address): Int {
     var hdr = bytes.builder()
     hdr.resize(5)
     var ok = true
     var got = 0L
     while (ok && got < 5L) {
-        val r = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got)
-        val k = r.unwrapOr(0L)
+        val k = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got).orElse(0L)
         if (k <= 0L) {
             ok = false
         } else {
@@ -80,14 +75,12 @@ fun clientTag(st: Address): Int {
 }
 
 // Sends the bytes of [b] as they are.
-@unsafe
-fun raw(st: Address, b: bytes.ByteBuilder): Unit {
-    val r = socket.plainSend(st, b.rawData(), b.size() as Long)
+unsafe fun raw(st: Address, b: bytes.ByteBuilder): Unit {
+    socket.plainSend(st, b.rawData(), b.size() as Long).catch { _ -> }
 }
 
 // Frame [tag] with body [body]; [claimed]: announced length (-1 = the real one).
-@unsafe
-fun frame(st: Address, tag: Int, body: bytes.ByteBuilder, claimed: Int): Unit {
+unsafe fun frame(st: Address, tag: Int, body: bytes.ByteBuilder, claimed: Int): Unit {
     var f = bytes.builder(body.size() + 5)
     f.append(tag as UByte)
     f.appendBE32(if (claimed < 0) { body.size() + 4 } else { claimed })
@@ -95,16 +88,14 @@ fun frame(st: Address, tag: Int, body: bytes.ByteBuilder, claimed: Int): Unit {
     raw(st, f)
 }
 
-@unsafe
-fun ready(st: Address): Unit {
+unsafe fun ready(st: Address): Unit {
     var b = bytes.builder()
     b.append(73u8)
     frame(st, 90, b, -1)
 }
 
 // SSL probe -> 'N', StartupMessage read, AuthenticationOk, ReadyForQuery.
-@unsafe
-fun fakeStartup(st: Address): Bool {
+unsafe fun fakeStartup(st: Address): Bool {
     if (!readExact(st, 8L)) {
         return false
     }
@@ -112,9 +103,9 @@ fun fakeStartup(st: Address): Bool {
     b.append(78u8)
     raw(st, b)
     b.resize(4)
-    val lenOk = socket.plainRecv(st, b.rawDataMut(), 4L)
+    val lenOk = socket.plainRecv(st, b.rawDataMut(), 4L).errorOrNull()
     val len = wire.readBE32(b.rawData(), 0L)
-    if (lenOk.isErr() || len < 8L || !readExact(st, len - 4L)) {
+    if (lenOk != null || len < 8L || !readExact(st, len - 4L)) {
         return false
     }
     b.clear()
@@ -125,8 +116,7 @@ fun fakeStartup(st: Address): Bool {
 }
 
 // One column "n", then one row "1", CommandComplete, ReadyForQuery.
-@unsafe
-fun goodAnswer(st: Address): Unit {
+unsafe fun goodAnswer(st: Address): Unit {
     var b = bytes.builder()
     b.appendBE16(1)
     wire.appendCStr(b, "n")
@@ -144,8 +134,7 @@ fun goodAnswer(st: Address): Unit {
 }
 
 // Reply of scenario [s] to the first query.
-@unsafe
-fun misbehave(st: Address, s: Int): Unit {
+unsafe fun misbehave(st: Address, s: Int): Unit {
     var b = bytes.builder()
     if (s == 1) {
         // absurd length
@@ -187,31 +176,29 @@ fun misbehave(st: Address, s: Int): Unit {
     // s == 0: nothing, close in the middle of the exchange
 }
 
-@unsafe
-fun fakeServer(own l: net.TcpListener, count: Int): Unit {
+unsafe fun fakeServer(own l: net.TcpListener, count: Int): Unit {
     var s = 0
     while (s < count) {
-        val st = net.intoRaw(own l.accept().unwrap())
+        val st = net.intoRaw(own l.accept().orPanic("unwrap"))
         if (fakeStartup(st) && clientTag(st) == 81) {
             misbehave(st, s)
         }
-        val closed = socket.stateClose(st)
+        socket.stateClose(st).catch { _ -> }
         s += 1
     }
-    net.closeListener(own l).unwrap()
+    net.closeListener(own l).orPanic("unwrap")
 }
 
-@unsafe
-fun scenario(port: Int, s: Int): String {
-    val db = pg.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").unwrap()
-    val r = db.query("SELECT 1")
-    if (r.isOk()) {
+unsafe panic fun scenario(port: Int, s: Int): String {
+    val db = pg.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").orPanic("unwrap")
+    val msg = db.query("SELECT 1").errorOrNull()
+    if (msg == null) {
         testing.fail("scenario ${s}: Err expected")
+        return ""
     }
-    val msg = r.error()
     if (s == 2) {
         testing.assertContains(msg, "fake server: request refused (code 57P01)")
-        val again = db.query("SELECT 1").unwrap()
+        val again = db.query("SELECT 1").orPanic("unwrap")
         testing.assertEquals(again.size(), 1, "connection reusable after the error")
         testing.assertEquals(again.get(0).get(0), "1")
         testing.assertEquals(again.get(0).name(0), "n")
@@ -219,8 +206,8 @@ fun scenario(port: Int, s: Int): String {
     return msg
 }
 
-@test @unsafe fun corruptedFrames() {
-    val l = net.listen("127.0.0.1", 0).unwrap()
+@test unsafe fun corruptedFrames() {
+    val l = net.listen("127.0.0.1", 0).orPanic("unwrap")
     val port = l.port()
     val count = 7
     val server = spawn { fakeServer(own l, count) }

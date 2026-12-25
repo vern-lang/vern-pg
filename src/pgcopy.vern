@@ -18,8 +18,7 @@ fun splitLines(text: String, mut lines: List<String>): String {
 }
 
 // COPY ... TO STDOUT: the lines of the stream (without their trailing \n).
-@unsafe
-pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
+pub unsafe fun copyTo(c: Address, sql: String): List<String> ! String {
     wire.sendSimple(c, sql)?
     var lines = mutableListOf<String>()
     var pending = ""
@@ -48,17 +47,16 @@ pub fun copyTo(c: Address, sql: String): Result<List<String>, String> {
         // 'H' CopyOutResponse, 'c' CopyDone, 'C' CommandComplete, 'S', 'N': ignored
     }
     if (failure != "") {
-        return Err(failure)
+        fail failure
     }
     if (!pending.isEmpty()) {
         lines.add(pending)
     }
-    return Ok(lines)
+    return lines
 }
 
 // Sends [data] in CopyData ('d') frames of at most 32 KB, then CopyDone ('c').
-@unsafe
-fun sendCopyData(c: Address, data: String): Result<Unit, String> {
+unsafe fun sendCopyData(c: Address, data: String): Unit ! String {
     val total = data.size() as Long
     val block = 32768L
     var b = bytes.builder(5 + (block as Int))   // one buffer, reused by `clear`
@@ -78,12 +76,11 @@ fun sendCopyData(c: Address, data: String): Result<Unit, String> {
     b.clear()
     val at = wire.beginFrame(b, 99)        // 'c'
     wire.endFrame(b, at)
-    return wire.send(c, b)
+    return wire.send(c, b)?
 }
 
 // COPY ... FROM STDIN: returns the CommandComplete tag (e.g. "COPY 2").
-@unsafe
-pub fun copyFrom(c: Address, sql: String, data: String): Result<String, String> {
+pub unsafe fun copyFrom(c: Address, sql: String, data: String): String ! String {
     wire.sendSimple(c, sql)?
     var tag = ""
     var gotIn = false
@@ -110,10 +107,10 @@ pub fun copyFrom(c: Address, sql: String, data: String): Result<String, String> 
         // 'H'/'d'/'c' (COPY TO STDOUT read by mistake), 'T', 'D', 'S', 'N': ignored
     }
     if (failure != "") {
-        return Err(failure)
+        fail failure
     }
     if (!gotIn) {
-        return Err("the query is not a COPY FROM STDIN (no CopyInResponse)")
+        fail "the query is not a COPY FROM STDIN (no CopyInResponse)"
     }
-    return Ok(tag)
+    return tag
 }

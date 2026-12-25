@@ -15,8 +15,7 @@ pub struct Notification {
 // Quoted identifier: each inner " is doubled.
 pub fun quoteIdent(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
 
-@unsafe
-fun simple(c: Address, sql: String): Result<Unit, String> {
+unsafe fun simple(c: Address, sql: String): Unit ! String {
     wire.sendSimple(c, sql)?
     var failure = ""
     var done = false
@@ -28,44 +27,40 @@ fun simple(c: Address, sql: String): Result<Unit, String> {
         done = f.tag == 90
     }
     if (failure != "") {
-        return Err(failure)
+        fail failure
     }
 }
 
-@unsafe
-pub fun listen(c: Address, channel: String): Result<Unit, String> = simple(c, "LISTEN ${quoteIdent(channel)}")
+pub unsafe fun listen(c: Address, channel: String): Unit ! String = simple(c, "LISTEN ${quoteIdent(channel)}")
 
-@unsafe
-pub fun unlisten(c: Address, channel: String): Result<Unit, String> = simple(c, "UNLISTEN ${quoteIdent(channel)}")
+pub unsafe fun unlisten(c: Address, channel: String): Unit ! String = simple(c, "UNLISTEN ${quoteIdent(channel)}")
 
 // Decodes the body of an 'A' frame.
-@unsafe
-pub fun decode(body: Address, len: Long): Result<Notification, String> {
+pub unsafe fun decode(body: Address, len: Long): Notification ! String {
     if (len < 6L) {
-        return Err("invalid notification frame from the server")
+        fail "invalid notification frame from the server"
     }
     val pid = wire.readBE32(body, 0L) as Int
     val ch = wire.readCStr(body, 4L, len)?
     val pl = wire.readCStr(body, 4L + ch.b, len)?
-    return Ok(Notification { channel = ch.a, payload = pl.a, pid = pid })
+    return Notification { channel = ch.a, payload = pl.a, pid = pid }
 }
 
 // Returns the next notification (queued ones first), blocking if needed.
-@unsafe
-pub fun waitNotification(c: Address): Result<Notification, String> {
+pub unsafe fun waitNotification(c: Address): Notification ! String {
     val queued = wire.dequeue(c)
     if (queued != null) {
-        return decode(queued.rawData(), queued.size() as Long)
+        return decode(queued.rawData(), queued.size() as Long)?
     }
     while (true) {
         val f = wire.readAny(c)?
         if (f.tag == 65) {
-            return decode(f.raw(), f.len)
+            return decode(f.raw(), f.len)?
         }
         if (f.tag == 69) {
-            return Err(wire.parseError(f.raw(), f.len)?)
+            fail wire.parseError(f.raw(), f.len)?
         }
         // 'S' ParameterStatus, 'N' NoticeResponse...: ignored
     }
-    return Err("internal bug: wait loop")
+    fail "internal bug: wait loop"
 }

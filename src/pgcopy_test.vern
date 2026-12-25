@@ -3,11 +3,11 @@
 import testing
 import vern_pg as pg
 
-fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
+fun url(): String = getenv("VERN_PG_URL").orElse("")
 
-@test fun copyToStdout(): Result<Unit, String> {
+@test fun copyToStdout(): Unit ! String {
     if (url().isEmpty()) {
-        return Ok(())
+        return ()
     }
     val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t_copy (id int, name text)")?
@@ -18,9 +18,9 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertEquals(none.size(), 0)
 }
 
-@test fun copyFromStdin(): Result<Unit, String> {
+@test fun copyFromStdin(): Unit ! String {
     if (url().isEmpty()) {
-        return Ok(())
+        return ()
     }
     val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t2 (id int, name text)")?
@@ -36,16 +36,16 @@ fun url(): String = getenv("VERN_PG_URL").unwrapOr("")
     testing.assertEquals(t.get(0, 0), "3002")
 }
 
-@test fun copyErrors(): Result<Unit, String> {
+@test fun copyErrors(): Unit ! String {
     if (url().isEmpty()) {
-        return Ok(())
+        return ()
     }
     val db = pg.connect(url())?
     db.exec("CREATE TEMP TABLE t3 (id int)")?
-    testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "not an integer\n").error(), "integer")
-    testing.assertContains(db.copyTo("COPY t3 FROM STDIN").error(), "copyFrom")
-    testing.assertContains(db.copyFrom("SELECT 1", "").error(), "not a COPY FROM STDIN")
-    testing.assertErr(db.exec("COPY t3 FROM STDIN"), "COPY FROM STDIN via exec: aborted")
+    testing.assertContains(db.copyFrom("COPY t3 FROM STDIN", "not an integer\n").errorOrNull() ?: "", "integer")
+    testing.assertContains(db.copyTo("COPY t3 FROM STDIN").errorOrNull() ?: "", "copyFrom")
+    testing.assertContains(db.copyFrom("SELECT 1", "").errorOrNull() ?: "", "not a COPY FROM STDIN")
+    testing.assertTrue(db.exec("COPY t3 FROM STDIN").errorOrNull() != null, "COPY FROM STDIN via exec: aborted")
     val after = db.read("SELECT count(*) FROM t3")?
     testing.assertEquals(after.get(0, 0), "0", "connection reusable")
 }

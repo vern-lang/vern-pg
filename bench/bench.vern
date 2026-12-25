@@ -1,0 +1,166 @@
+// Micro-benchmark of vern-pg's pure hot paths (no PostgreSQL server needed).
+// Run: VERN_LIB=/home/brandon/Documents/vern-repositories/vern-pg/src vern run bench/bench.vern
+import bytes
+import conninfo
+import sqlscan
+import wire
+import auth
+
+struct BenchClock {
+    val label: String
+}
+
+uses(clock: BenchClock)
+fun report(name: String, iters: Int, elapsedMs: Long): Unit {
+    val opsPerSec = if (elapsedMs > 0L) {
+        ((iters as Double) * 1000.0) / (elapsedMs as Double)
+    } else {
+        0.0
+    }
+    val nsPerOp = ((elapsedMs as Double) * 1000000.0) / (iters as Double)
+    println("[${clock.label}] ${name}: ${iters} iters in ${elapsedMs} ms (${nsPerOp} ns/op, ${opsPerSec} ops/s)")
+}
+
+uses(clock: BenchClock)
+fun benchConninfoUri(iters: Int): Unit {
+    val uri = "postgresql://ada:p%40ss%C3%A9@db.example:6543/ventes?sslmode=verify-full&application_name=bench"
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val m = conninfo.parse(uri).orPanic("uri")
+        acc += m.size()
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("conninfo.parse(uri)", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+fun benchConninfoKv(iters: Int): Unit {
+    val kv = "host=127.0.0.1 port=5432 dbname=app user=ada password='secret value' sslmode=prefer connect_timeout=5"
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val m = conninfo.parse(kv).orPanic("kv")
+        acc += m.size()
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("conninfo.parse(kv)", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+fun benchSqlscan(iters: Int): Unit {
+    val sql = "SELECT id, name, '$99' FROM users -- $88\nWHERE email = $1 AND active = $2 AND age >= $3 /* $77 */"
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        acc += sqlscan.countParams(sql)
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("sqlscan.paramCount", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+fun benchByteaHex(iters: Int): Unit {
+    val hex = "\\x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val b = sqlscan.bytesOfHexText(hex).orPanic("hex")
+        acc += b.size()
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("sqlscan.bytesOfHexText(32B)", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+unsafe fun benchWireFrame(iters: Int): Unit {
+    var b = bytes.builder(128)
+    var acc = 0L
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        b.clear()
+        val at = wire.beginFrame(b, 81)
+        wire.appendCStr(b, "SELECT id, name FROM users WHERE id = $1")
+        wire.endFrame(b, at)
+        val p = b.rawData()
+        val frameLen = wire.readBE32(p, 1L)
+        val s = wire.readCStr(p, 5L, b.size() as Long).orPanic("cstr")
+        acc += frameLen + s.b
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0L) { println("unreachable") }
+    report("wire.frame encode+decode", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+unsafe fun benchWireError(iters: Int): Unit {
+    var e = bytes.builder(128)
+    e.append(83u8)
+    wire.appendCStr(e, "ERROR")
+    e.append(67u8)
+    wire.appendCStr(e, "42P01")
+    e.append(77u8)
+    wire.appendCStr(e, "relation \"users\" does not exist")
+    e.append(0u8)
+    val p = e.rawData()
+    val n = e.size() as Long
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val msg = wire.parseError(p, n).orPanic("err")
+        acc += msg.size()
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("wire.parseError", iters, elapsed)
+}
+
+uses(clock: BenchClock)
+unsafe fun benchMd5Auth(iters: Int): Unit {
+    var body = bytes.builder(8)
+    body.appendBE32(5)
+    body.appendBytes(Bytes.fromHex("01020304").orPanic("salt"))
+    val saltPtr = body.rawData()
+    var acc = 0
+    val t0 = Time.now()
+    var i = 0
+    while (i < iters) {
+        val h = auth.md5Password("supersecret", "postgres", saltPtr)
+        acc += h.size()
+        i += 1
+    }
+    val elapsed = Time.now().minus(t0).millis()
+    if (acc == 0) { println("unreachable") }
+    report("auth.md5Password", iters, elapsed)
+}
+
+fun main() {
+    println("=== vern-pg micro-benchmarks (no server) ===")
+    with(clock = BenchClock { label = "vern-pg" }) {
+        benchConninfoUri(50000)
+        benchConninfoKv(50000)
+        benchSqlscan(100000)
+        benchByteaHex(100000)
+        unsafe {
+            benchWireFrame(200000)
+            benchWireError(100000)
+            benchMd5Auth(50000)
+        }
+    }
+}

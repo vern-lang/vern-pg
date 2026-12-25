@@ -4,8 +4,8 @@
 //   cd examples && vern run example.vern "host=/var/run/postgresql dbname=postgres"
 import pg
 
-fun main(args: List<String>): Result<Unit, String> {
-    val info = if (args.size() > 0) { args.get(0) } else { getenv("VERN_PG_URL").unwrapOr("") }
+fun main(args: List<String>): Unit ! String {
+    val info = if (args.size() > 0) { args.get(0) } else { getenv("VERN_PG_URL").orElse("") }
     val db = pg.connect(info)?
     println("connected (${pg.version()})")
     db.exec("CREATE TEMP TABLE fruits (id int, name text, note text)")?

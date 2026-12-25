@@ -14,8 +14,7 @@ import bytes
 // [44] transaction status (Int: 'I', 'T', 'E'; 0 before the first 'Z')
 // [48] notification queue (Address, 0 = empty) [56] its length [64] its capacity
 
-@unsafe
-pub fun newConn(st: Address, useTls: Bool): Address {
+pub unsafe fun newConn(st: Address, useTls: Bool): Address {
     val c = Memory.alloc(72L)
     Memory.write<Address>(c, 0L, own st)
     Memory.write<Address>(c, 8L, own Memory.alloc(65536L))
@@ -30,31 +29,27 @@ pub fun newConn(st: Address, useTls: Bool): Address {
     return c
 }
 
-@unsafe
-pub fun socketOf(c: Address): Address = Memory.read<Address>(c, 0L)
+pub unsafe fun socketOf(c: Address): Address = Memory.read<Address>(c, 0L)
 
-@unsafe
-pub fun isTls(c: Address): Bool = Memory.read<Int>(c, 40L) == 1
+pub unsafe fun isTls(c: Address): Bool = Memory.read<Int>(c, 40L) == 1
 
 // Status byte of the last ReadyForQuery: 'I' (73) idle, 'T' (84) in a transaction,
 // 'E' (69) in a failed transaction.
-@unsafe
-pub fun txStatus(c: Address): Int = Memory.read<Int>(c, 44L)
+pub unsafe fun txStatus(c: Address): Int = Memory.read<Int>(c, 44L)
 
 // End of session: Terminate ('X') sent over the same channel (encrypted under TLS), then
 // the channel is closed and the buffer, queue and block are freed. Errors are ignored:
 // the server may have closed the connection first.
-@unsafe
-pub fun close(c: Address): Unit {
+pub unsafe fun close(c: Address): Unit {
     var b = bytes.builder(5)
     val at = beginFrame(b, 88)
     endFrame(b, at)
-    val sent = send(c, b)
+    send(c, b).catch { _ -> }
     val st = socketOf(c)
     if (isTls(c)) {
-        val closed = tls.closeRaw(st)
+        tls.closeRaw(st).catch { _ -> }
     } else {
-        val closed = socket.stateClose(st)
+        socket.stateClose(st).catch { _ -> }
     }
     Memory.free(Memory.read<Address>(c, 8L))
     val q = Memory.read<Address>(c, 48L)
@@ -66,45 +61,25 @@ pub fun close(c: Address): Unit {
 
 // Read timeout (null = no limit): past it, reads return Err. Bytes already received stay
 // in the buffer.
-@unsafe
-pub fun setReadTimeout(c: Address, timeout: Duration?): Result<Unit, String> {
-    val r = socket.setTimeout(socketOf(c), libc.SO_RCVTIMEO(), 2, timeout, "read timeout")
-    if (r.isErr()) {
-        return Err(r.error().message)
-    }
+pub unsafe fun setReadTimeout(c: Address, timeout: Duration?): Unit ! String {
+    socket.setTimeout(socketOf(c), libc.SO_RCVTIMEO(), 2, timeout, "read timeout").mapError { e -> e.message }?
 }
 
 // At most [n] bytes into [dst]; 0 = end of stream.
-@unsafe
-fun recvInto(c: Address, dst: Address, n: Long): Result<Long, String> {
+unsafe fun recvInto(c: Address, dst: Address, n: Long): Long ! String {
     if (isTls(c)) {
-        val k = tls.recvRaw(socketOf(c), dst, n)
-        if (k.isErr()) {
-            return Err(k.error().message)
-        }
-        return Ok(k.unwrap())
+        return tls.recvRaw(socketOf(c), dst, n).mapError { e -> e.message }?
     }
-    val k = socket.plainRecv(socketOf(c), dst, n)
-    if (k.isErr()) {
-        return Err(k.error().message)
-    }
-    return Ok(k.unwrap())
+    return socket.plainRecv(socketOf(c), dst, n).mapError { e -> e.message }?
 }
 
 // Sends the [n] bytes of [p].
-@unsafe
-pub fun sendAll(c: Address, p: Address, n: Long): Result<Unit, String> {
+pub unsafe fun sendAll(c: Address, p: Address, n: Long): Unit ! String {
     if (isTls(c)) {
-        val k = tls.sendRaw(socketOf(c), p, n)
-        if (k.isErr()) {
-            return Err(k.error().message)
-        }
-        return Ok(())
+        tls.sendRaw(socketOf(c), p, n).mapError { e -> e.message }?
+        return ()
     }
-    val k = socket.plainSend(socketOf(c), p, n)
-    if (k.isErr()) {
-        return Err(k.error().message)
-    }
+    socket.plainSend(socketOf(c), p, n).mapError { e -> e.message }?
 }
 
 // Starts a frame of type [tag] (ASCII byte of the protocol): type, then a provisional
@@ -129,13 +104,11 @@ pub fun appendCStr(mut b: bytes.ByteBuilder, s: String): Unit {
 }
 
 // Sends all of [b] in one call.
-@unsafe
-pub fun send(c: Address, b: bytes.ByteBuilder): Result<Unit, String> = sendAll(c, b.rawData(), b.size() as Long)
+pub unsafe fun send(c: Address, b: bytes.ByteBuilder): Unit ! String = sendAll(c, b.rawData(), b.size() as Long)
 
 // Raw write into the notification queue (block managed by `enqueue`, capacity already
 // checked): big-endian 32-bit integer at byte [n], then [m] bytes of [src].
-@unsafe
-fun putBE32(buf: Address, n: Long, v: Long): Long {
+unsafe fun putBE32(buf: Address, n: Long, v: Long): Long {
     var i = 0
     while (i < 4) {
         Memory.write<UByte>(buf, n + (i as Long), own ((v shr (8 * (3 - i))) and 255L) as UByte)
@@ -144,45 +117,41 @@ fun putBE32(buf: Address, n: Long, v: Long): Long {
     return n + 4L
 }
 
-@unsafe
-fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
+unsafe fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
     if (m > 0L) {
         Memory.move(Memory.offset(buf, n), src, m)
     }
 }
 
 // Simple query ('Q' + text + zero), sent in one call.
-@unsafe
-pub fun sendSimple(c: Address, sql: String): Result<Unit, String> {
+pub unsafe fun sendSimple(c: Address, sql: String): Unit ! String {
     var b = bytes.builder(sql.size() + 6)
     val at = beginFrame(b, 81)
     appendCStr(b, sql)
     endFrame(b, at)
-    return send(c, b)
+    return send(c, b)?
 }
 
 // Frame read from the buffer. The body is a borrow (nothing to free), valid until the
 // next `readFrame`.
-pub struct Frame {
+pub struct Frame : Droppable {
     pub val tag: Int
     val body: Address
     pub val len: Long
 }
 
-@unsafe
-pub fun Frame.raw(): Address = this.body
+pub unsafe fun Frame.raw(): Address = this.body
 
-pub @drop fun Frame.close(): Unit = ()
+pub fun Frame.drop(): Unit = ()
 
 // Ensures [needed] readable bytes from the position: compacts the buffer, grows it if a
 // frame exceeds its capacity, then reads the socket. Received bytes are counted as they
 // arrive, so nothing is lost after a timeout.
-@unsafe
-fun refill(c: Address, needed: Long): Result<Unit, String> {
+unsafe fun refill(c: Address, needed: Long): Unit ! String {
     var pos = Memory.read<Long>(c, 32L)
     var len = Memory.read<Long>(c, 24L)
     if (len - pos >= needed) {
-        return Ok(())
+        return ()
     }
     var buf = Memory.read<Address>(c, 8L)
     var capa = Memory.read<Long>(c, 16L)
@@ -202,7 +171,7 @@ fun refill(c: Address, needed: Long): Result<Unit, String> {
     while (len < needed) {
         val n = recvInto(c, Memory.offset(buf, len), capa - len)?
         if (n == 0L) {
-            return Err("connection closed by the server")
+            fail "connection closed by the server"
         }
         len += n
         Memory.write<Long>(c, 24L, own len)
@@ -210,15 +179,14 @@ fun refill(c: Address, needed: Long): Result<Unit, String> {
 }
 
 // Reads the next frame, whatever it is. A ReadyForQuery ('Z') updates the transaction status.
-@unsafe
-pub fun readAny(c: Address): Result<Frame, String> {
+pub unsafe fun readAny(c: Address): Frame ! String {
     refill(c, 5L)?
     val pos = Memory.read<Long>(c, 32L)
     val head = Memory.offset(Memory.read<Address>(c, 8L), pos)
     val tag = Memory.read<UByte>(head, 0L) as Int
     val total = readBE32(head, 1L)
     if (total < 4L || total > 1073741824L) {
-        return Err("invalid frame from the server: length ${total}")
+        fail "invalid frame from the server: length ${total}"
     }
     val bodyLen = total - 4L
     refill(c, 5L + bodyLen)?
@@ -228,27 +196,25 @@ pub fun readAny(c: Address): Result<Frame, String> {
     if (tag == 90 && bodyLen >= 1L) {
         Memory.write<Int>(c, 44L, own (Memory.read<UByte>(body, 0L) as Int))
     }
-    return Ok(Frame { tag = tag, body = body, len = bodyLen })
+    return Frame { tag = tag, body = body, len = bodyLen }
 }
 
 // Reads the next frame of a reply. A notification ('A') arriving meanwhile is queued for
 // `waitNotification` (as in libpq) and is not returned.
-@unsafe
-pub fun readFrame(c: Address): Result<Frame, String> {
+pub unsafe fun readFrame(c: Address): Frame ! String {
     while (true) {
         val f = readAny(c)?
         if (f.tag != 65) {
-            return Ok(f)
+            return f
         }
         enqueue(c, f.raw(), f.len)
     }
-    return Err("internal bug: read loop")
+    fail "internal bug: read loop"
 }
 
 // Reads frames up to ReadyForQuery ('Z'): puts the protocol back in phase after an error.
 // The connection stays usable.
-@unsafe
-pub fun drainToReady(c: Address): Result<Unit, String> {
+pub unsafe fun drainToReady(c: Address): Unit ! String {
     var done = false
     while (!done) {
         val f = readFrame(c)?
@@ -258,8 +224,7 @@ pub fun drainToReady(c: Address): Result<Unit, String> {
 
 // Notification queue: a sequence of [BE32 length][body of an 'A' frame].
 
-@unsafe
-fun enqueue(c: Address, body: Address, n: Long): Unit {
+unsafe fun enqueue(c: Address, body: Address, n: Long): Unit {
     var q = Memory.read<Address>(c, 48L)
     val len = Memory.read<Long>(c, 56L)
     var capa = Memory.read<Long>(c, 64L)
@@ -278,8 +243,7 @@ fun enqueue(c: Address, body: Address, n: Long): Unit {
 }
 
 // First queued notification (body copied), or null if the queue is empty.
-@unsafe
-pub fun dequeue(c: Address): Bytes? {
+pub unsafe fun dequeue(c: Address): Bytes? {
     val len = Memory.read<Long>(c, 56L)
     if (len == 0L) {
         return null
@@ -296,8 +260,7 @@ pub fun dequeue(c: Address): Bytes? {
 // Reads inside a frame body, bounded by its length: a corrupt frame gives Err, never a read past it.
 
 // Big-endian 32-bit integer read at [o] (signed: a NULL in DataRow is -1).
-@unsafe
-pub fun readBE32(p: Address, o: Long): Long {
+pub unsafe fun readBE32(p: Address, o: Long): Long {
     var v = 0L
     var i = 0L
     while (i < 4L) {
@@ -311,8 +274,7 @@ pub fun readBE32(p: Address, o: Long): Long {
 }
 
 // Big-endian 16-bit integer read at [o].
-@unsafe
-pub fun readBE16(p: Address, o: Long): Int {
+pub unsafe fun readBE16(p: Address, o: Long): Int {
     val a = Memory.read<UByte>(p, o) as Int
     val b = Memory.read<UByte>(p, o + 1L) as Int
     return (a shl 8) or b
@@ -325,22 +287,20 @@ pub struct Pair {
     pub val b: Long
 }
 
-@unsafe
-pub fun readCStr(p: Address, o: Long, end: Long): Result<Pair, String> {
+pub unsafe fun readCStr(p: Address, o: Long, end: Long): Pair ! String {
     var n = 0L
     while (o + n < end && Memory.read<UByte>(p, o + n) != 0) {
         n += 1L
     }
     if (o + n >= end) {
-        return Err("invalid frame from the server: text without final zero")
+        fail "invalid frame from the server: text without final zero"
     }
-    return Ok(Pair { a = stringFrom(Memory.offset(p, o), n), b = n + 1L })
+    return Pair { a = stringFrom(Memory.offset(p, o), n), b = n + 1L }
 }
 
 // New String copied from the [n] bytes of [p], without UTF-8 validation: the session uses
 // client_encoding=UTF8 and the text protocol never carries a zero byte.
-@unsafe
-pub fun stringFrom(p: Address, n: Long): String {
+pub unsafe fun stringFrom(p: Address, n: Long): String {
     val buf = Memory.stringBuffer(n + 1L)
     Memory.move(buf, p, n)
     return Memory.stringFinish(buf, n)
@@ -348,8 +308,7 @@ pub fun stringFrom(p: Address, n: Long): String {
 
 // Message of an ErrorResponse ('E'): fields (one type byte, zero-terminated text), the list
 // ends with a zero byte. Returns "message (code XXXXX)".
-@unsafe
-pub fun parseError(body: Address, len: Long): Result<String, String> {
+pub unsafe fun parseError(body: Address, len: Long): String ! String {
     var cur = 0L
     var message = ""
     var code = ""
@@ -368,7 +327,7 @@ pub fun parseError(body: Address, len: Long): Result<String, String> {
         }
     }
     if (code == "") {
-        return Ok(message)
+        return message
     }
-    return Ok("${message} (code ${code})")
+    return "${message} (code ${code})"
 }

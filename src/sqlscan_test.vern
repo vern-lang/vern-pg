@@ -30,7 +30,7 @@ fun n(sql: String): Int = sqlscan.countParams(sql)
     testing.assertEquals(n("SELECT \$\$abc\$\$, $1"), 1)
 }
 
-@test fun decodesBytea(): Result<Unit, String> {
+@test fun decodesBytea(): Unit ! String {
     val b = sqlscan.bytesOfHexText("\\x00ff")?
     testing.assertEquals(b.size(), 2)
     testing.assertEquals(b.byteAt(0) as Int, 0)
@@ -38,8 +38,8 @@ fun n(sql: String): Int = sqlscan.countParams(sql)
     val u = sqlscan.bytesOfHexText("\\xCAFE")?
     testing.assertEquals(u.byteAt(0) as Int, 202)
     testing.assertEquals(u.byteAt(1) as Int, 254)
-    testing.assertErr(sqlscan.bytesOfHexText("\\x0"), "odd length")
-    testing.assertErr(sqlscan.bytesOfHexText("abc"), "no prefix")
-    testing.assertErr(sqlscan.bytesOfHexText(""))
-    testing.assertErr(sqlscan.bytesOfHexText("\\xzz"))
+    testing.assertTrue(sqlscan.bytesOfHexText("\\x0").errorOrNull() != null, "odd length")
+    testing.assertTrue(sqlscan.bytesOfHexText("abc").errorOrNull() != null, "no prefix")
+    testing.assertTrue(sqlscan.bytesOfHexText("").errorOrNull() != null, "empty")
+    testing.assertTrue(sqlscan.bytesOfHexText("\\xzz").errorOrNull() != null, "bad hex")
 }

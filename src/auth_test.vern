@@ -4,15 +4,15 @@ import testing
 import bytes
 import auth
 
-@test @unsafe fun md5Password() {
+@test unsafe fun md5Password() {
     // md5(md5("pass" + "kern") + salt 01 02 03 04), the salt following the code 5 of the 'R' frame
     var body = bytes.builder()
     body.appendBE32(5)
-    body.appendBytes(Bytes.fromHex("01020304").unwrap())
+    body.appendBytes(Bytes.fromHex("01020304").orPanic("unwrap"))
     testing.assertEquals(auth.md5Password("pass", "kern", body.rawData()), "md5a13d3cb898dc3c939f1f00c4fd36b321")
 }
 
-@test @unsafe fun md5Vectors() {
+@test unsafe fun md5Vectors() {
     val e = ""
     testing.assertEquals(auth.md5Hex2(e.rawData(), 0L, e.rawData(), 0L), "d41d8cd98f00b204e9800998ecf8427e")
     val a = "ab"

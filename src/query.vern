@@ -72,16 +72,14 @@ fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
 }
 
 // Query without parameters, simple protocol.
-@unsafe
-pub fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+pub unsafe fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
     wire.sendSimple(c, sql)?
-    return readAnswer(c, columns, values, nulls)
+    return readAnswer(c, columns, values, nulls)?
 }
 
 // Parameterized query, extended protocol: Parse (unnamed statement, types inferred by the
 // server), Bind, Describe, Execute, Sync, in one send.
-@unsafe
-pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+pub unsafe fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
     checkParams(sql, params)
     var b = bytes.builder(64 + sql.size() + (valuesSize(params) as Int) + 32)
     val at = wire.beginFrame(b, 80)   // 'P'
@@ -92,13 +90,12 @@ pub fun runExtended(c: Address, sql: String, params: List<String?>, mut columns:
     writeBind(b, "", params)
     writeDescribeExecuteSync(b, true)
     wire.send(c, b)?
-    return readAnswer(c, columns, values, nulls)
+    return readAnswer(c, columns, values, nulls)?
 }
 
 // Prepares the named statement [name] on the server (Parse + Sync). The SQL is parsed
 // only once; `runPrepared` runs it afterwards.
-@unsafe
-pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
+pub unsafe fun prepare(c: Address, name: String, sql: String): Unit ! String {
     var b = bytes.builder(32 + name.size() + sql.size())
     val at = wire.beginFrame(b, 80)   // 'P'
     wire.appendCStr(b, name)
@@ -116,19 +113,17 @@ pub fun prepare(c: Address, name: String, sql: String): Result<Unit, String> {
 
 // Runs the prepared statement [name] (Bind + [Describe] + Execute + Sync, one send). The
 // statement fixes the number of values: the server refuses otherwise.
-@unsafe
-pub fun runPrepared(c: Address, name: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+pub unsafe fun runPrepared(c: Address, name: String, params: List<String?>, describe: Bool, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
     var b = bytes.builder(64 + name.size() + (valuesSize(params) as Int) + 32)
     writeBind(b, name, params)
     writeDescribeExecuteSync(b, describe)
     wire.send(c, b)?
-    return readAnswer(c, columns, values, nulls)
+    return readAnswer(c, columns, values, nulls)?
 }
 
 // Reads the answers up to ReadyForQuery ('Z') into the caller's lists. A server error
 // ('E') is returned after the 'Z', so the connection stays usable.
-@unsafe
-pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Result<Raw, String> {
+pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
     var rows = 0
     var status = ""
     var failure = ""
@@ -142,14 +137,14 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
         if (tag == 68) {
             // 'D' DataRow: column count, then length (-1 = NULL) and text of each
             if (len < 2L) {
-                return Err(corrupt("DataRow"))
+                fail corrupt("DataRow")
             }
             val nc = wire.readBE16(body, 0L)
             var cur = 2L
             var j = 0
             while (j < nc) {
                 if (cur + 4L > len) {
-                    return Err(corrupt("DataRow"))
+                    fail corrupt("DataRow")
                 }
                 val l = wire.readBE32(body, cur)
                 cur += 4L
@@ -158,7 +153,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
                     nulls.add(true)
                 } else {
                     if (cur + l > len) {
-                        return Err(corrupt("DataRow"))
+                        fail corrupt("DataRow")
                     }
                     values.add(wire.stringFrom(Memory.offset(body, cur), l))
                     nulls.add(false)
@@ -170,7 +165,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
         } else if (tag == 84) {
             // 'T' RowDescription: name of each column, followed by 18 bytes of description
             if (len < 2L) {
-                return Err(corrupt("RowDescription"))
+                fail corrupt("RowDescription")
             }
             val nc = wire.readBE16(body, 0L)
             var cur = 2L
@@ -180,7 +175,7 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
                 columns.add(pr.a)
                 cur += pr.b + 18L
                 if (cur > len) {
-                    return Err(corrupt("RowDescription"))
+                    fail corrupt("RowDescription")
                 }
                 j += 1
             }
@@ -206,19 +201,18 @@ pub fun readAnswer(c: Address, mut columns: List<String>, mut values: List<Strin
         // (COPY TO STDOUT read by mistake): ignored
     }
     if (failed) {
-        return Err(failure)
+        fail failure
     }
-    return Ok(Raw { rows = rows, status = status })
+    return Raw { rows = rows, status = status }
 }
 
 // CopyFail ('f') with a message: the server aborts the COPY FROM STDIN in progress.
-@unsafe
-pub fun copyFail(c: Address, why: String): Result<Unit, String> {
+pub unsafe fun copyFail(c: Address, why: String): Unit ! String {
     var b = bytes.builder(why.size() + 6)
     val at = wire.beginFrame(b, 102)   // 'f'
     wire.appendCStr(b, why)
     wire.endFrame(b, at)
-    return wire.send(c, b)
+    return wire.send(c, b)?
 }
 
 fun corrupt(what: String): String = "invalid ${what} frame from the server (truncated or corrupt)"

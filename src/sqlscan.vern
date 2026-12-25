@@ -142,9 +142,9 @@ pub fun countParams(sql: String): Int {
 
 // Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"). Any other
 // format is an error.
-pub fun bytesOfHexText(s: String): Result<Bytes, String> {
+pub fun bytesOfHexText(s: String): Bytes ! String {
     if (!s.startsWith("\\x")) {
-        return Err("unexpected bytea format (expected \\x...)")
+        fail "unexpected bytea format (expected \\x...)"
     }
-    return Bytes.fromHex(s.substring(2, s.size()))
+    return Bytes.fromHex(s.substring(2, s.size()))?
 }
