@@ -80,49 +80,59 @@ table("Micro-benchmarks (vern-pg, sans serveur)", ["Benchmark", "Iters", "Temps"
 # 2. Single-row TCP (20,000 queries)
 single = {}
 for line in read("single.out"):
-    m = re.search(r"(db\.read|db\.query):\s+(\d+) queries in (\d+) ms", line)
+    m = re.search(r"(db\.pipelineView|db\.forEachView|db\.read|db\.query):\s+(\d+) queries in ([0-9.]+) ms", line)
     if m:
         key = f"vern-pg {m.group(1)}"
-        single.setdefault(key, []).append(int(m.group(3)))
+        single.setdefault(key, []).append(float(m.group(3)))
 for line in read("go.out"):
-    m = re.search(r"single-row:\s+(\d+) queries in (\d+) ms", line)
+    m = re.search(r"single-row:\s+(\d+) queries in ([0-9.]+) ms", line)
     if m:
-        single.setdefault("Go pgx/v5", []).append(int(m.group(2)))
+        single.setdefault("Go pgx/v5", []).append(float(m.group(2)))
 
 go_single = statistics.median(single["Go pgx/v5"]) if "Go pgx/v5" in single else None
 single_rows = []
-for name in ["Go pgx/v5", "vern-pg db.query", "vern-pg db.read"]:
+for name in ["Go pgx/v5", "vern-pg db.query", "vern-pg db.read", "vern-pg db.forEachView", "vern-pg db.pipelineView"]:
     if name not in single:
         continue
     med = statistics.median(single[name])
     us = (med * 1000.0) / 20000.0
     qps = 20000.0 / (med / 1000.0) if med > 0 else 0
-    delta = "-" if go_single is None or name == "Go pgx/v5" else f"{(med - go_single) / go_single * 100:+.1f}%"
-    single_rows.append([name, f"{med:.0f} ms", f"{us:.1f} us", f"{qps:,.0f}".replace(",", " "), delta])
+    if go_single is None or name == "Go pgx/v5":
+        delta = "-"
+    else:
+        ratio = go_single / med if med > 0 else 0
+        delta = f"{ratio:.1f}x ({(med - go_single) / go_single * 100:+.1f}%)"
+    med_s = f"{med:.2f} ms" if med < 20 else f"{med:.0f} ms"
+    single_rows.append([name, med_s, f"{us:.2f} us", f"{qps:,.0f}".replace(",", " "), delta])
 
 table(f"TCP single-row : 20 000 requetes (mediane sur {runs} runs)", ["Driver / API", "Mediane", "us/req", "req/s", "vs pgx/v5"], single_rows)
 
 # 3. Multi-row TCP (1,000 queries x 100 rows = 100,000 rows)
 multi = {}
 for line in read("rows.out"):
-    m = re.search(r"(db\.query|db\.readInto|db\.forEachRow|db\.read):\s+(\d+) q \(\d+ rows\) in (\d+) ms", line)
+    m = re.search(r"(db\.pipelineView|db\.forEachView|db\.forEachRow|db\.readInto|db\.read|db\.query):\s+(\d+) q \(\d+ rows\) in ([0-9.]+) ms", line)
     if m:
         key = f"vern-pg {m.group(1)}"
-        multi.setdefault(key, []).append(int(m.group(3)))
+        multi.setdefault(key, []).append(float(m.group(3)))
 for line in read("go.out"):
-    m = re.search(r"100 rows/q:\s+(\d+) q \(\d+ rows\) in (\d+) ms", line)
+    m = re.search(r"100 rows/q:\s+(\d+) q \(\d+ rows\) in ([0-9.]+) ms", line)
     if m:
-        multi.setdefault("Go pgx/v5", []).append(int(m.group(2)))
+        multi.setdefault("Go pgx/v5", []).append(float(m.group(2)))
 
 go_multi = statistics.median(multi["Go pgx/v5"]) if "Go pgx/v5" in multi else None
 multi_rows = []
-for name in ["Go pgx/v5", "vern-pg db.forEachRow", "vern-pg db.readInto", "vern-pg db.read", "vern-pg db.query"]:
+for name in ["Go pgx/v5", "vern-pg db.pipelineView", "vern-pg db.forEachView", "vern-pg db.forEachRow", "vern-pg db.readInto", "vern-pg db.read", "vern-pg db.query"]:
     if name not in multi:
         continue
     med = statistics.median(multi[name])
     rps = 100000.0 / (med / 1000.0) if med > 0 else 0
-    delta = "-" if go_multi is None or name == "Go pgx/v5" else f"{(med - go_multi) / go_multi * 100:+.1f}%"
-    multi_rows.append([name, f"{med:.0f} ms", f"{rps / 1e6:.2f} M/s", delta])
+    if go_multi is None or name == "Go pgx/v5":
+        delta = "-"
+    else:
+        ratio = go_multi / med if med > 0 else 0
+        delta = f"{ratio:.1f}x ({(med - go_multi) / go_multi * 100:+.1f}%)"
+    med_s = f"{med:.2f} ms" if med < 20 else f"{med:.0f} ms"
+    multi_rows.append([name, med_s, f"{rps / 1e6:.2f} M/s", delta])
 
 table(f"TCP multi-row : 1 000 x 100 lignes = 100 000 lignes (mediane sur {runs} runs)", ["Driver / API", "Mediane", "Lignes/s", "vs pgx/v5"], multi_rows)
 PY

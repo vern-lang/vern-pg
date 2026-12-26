@@ -7,104 +7,142 @@ import bytes
 import wire
 import vern_pg as pg
 
+@extern(lib = "c")
+fun vern_mono_ns(): Long
+
 unsafe fun sendBytes(st: Address, b: bytes.ByteBuilder): Unit {
-    socket.plainSend(st, b.rawData(), b.size() as Long).catch { _ -> }
-}
-
-unsafe fun readExact(st: Address, n: Long): Bool {
-    if (n <= 0L) {
-        return true
-    }
-    var b = bytes.builder(n as Int)
-    b.resize(n as Int)
-    var got = 0L
-    while (got < n) {
-        val k = socket.plainRecv(st, Memory.offset(b.rawDataMut(), got), n - got).orElse(0L)
-        if (k <= 0L) {
-            return false
-        }
-        got += k
-    }
-    return true
-}
-
-unsafe fun readClientTag(st: Address): Int {
-    var hdr = bytes.builder(5)
-    hdr.resize(5)
-    var got = 0L
-    while (got < 5L) {
-        val k = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 5L - got).orElse(0L)
-        if (k <= 0L) {
-            return -1
-        }
-        got += k
-    }
-    val tag = hdr.byteAt(0) as Int
-    val total = wire.readBE32(hdr.rawData(), 1L)
-    if (total < 4L || !readExact(st, total - 4L)) {
-        return -1
-    }
-    return tag
+    socket.plainSend(st, b.rawData(), b.sizeLong()).catch { _ -> }
 }
 
 unsafe fun fakePgServer(own l: net.TcpListener): Unit {
-    val st = net.intoRaw(own l.accept().orPanic("accept"))
+    val tcp = l.accept().orPanic("accept")
+    tcp.setNoDelay(true).catch { _ -> }
+    val st = net.intoRaw(own tcp)
+    val rbuf = Memory.alloc(65536L)
     // StartupMessage: length(4) + rest
-    var hdr = bytes.builder(4)
-    hdr.resize(4)
-    val k0 = socket.plainRecv(st, hdr.rawDataMut(), 4L).orElse(0L)
-    val slen = wire.readBE32(hdr.rawData(), 0L)
-    if (k0 == 4L && slen >= 8L && readExact(st, slen - 4L)) {
-        // Pre-built AuthOk + ReadyForQuery('I')
-        var init = bytes.builder(32)
-        val a0 = wire.beginFrame(init, 82) // 'R' AuthenticationOk
-        init.appendBE32(0)
-        wire.endFrame(init, a0)
-        val r0 = wire.beginFrame(init, 90) // 'Z' ReadyForQuery('I')
-        init.append(73u8)
-        wire.endFrame(init, r0)
-        sendBytes(st, init)
+    var got = 0L
+    while (got < 4L) {
+        val k = socket.plainRecv(st, Memory.offset(rbuf, got), 4L - got).orElse(0L)
+        if (k <= 0L) { break }
+        got += k
+    }
+    val slen = if (got == 4L) { wire.readBE32(rbuf, 0L) } else { 0L }
+    if (got == 4L && slen >= 8L && slen <= 65536L) {
+        while (got < slen) {
+            val k = socket.plainRecv(st, Memory.offset(rbuf, got), slen - got).orElse(0L)
+            if (k <= 0L) { break }
+            got += k
+        }
+        if (got == slen) {
+            // Pre-built AuthOk + ReadyForQuery('I')
+            var init = bytes.builder(32)
+            val a0 = wire.beginFrame(init, 82) // 'R' AuthenticationOk
+            init.appendBE32(0)
+            wire.endFrame(init, a0)
+            val r0 = wire.beginFrame(init, 90) // 'Z' ReadyForQuery('I')
+            init.append(73u8)
+            wire.endFrame(init, r0)
+            sendBytes(st, init)
 
-        // Pre-built RowDescription(id, name) + 1 DataRow("42", "Alice") + CommandComplete + ReadyForQuery
-        var reply = bytes.builder(128)
-        val d0 = wire.beginFrame(reply, 84) // 'T' RowDescription
-        reply.appendBE16(2)
-        wire.appendCStr(reply, "id")
-        reply.appendBE32(0)
-        reply.appendBE16(0)
-        reply.appendBE32(23)
-        reply.appendBE16(4)
-        reply.appendBE32(-1)
-        reply.appendBE16(0)
-        wire.appendCStr(reply, "name")
-        reply.appendBE32(0)
-        reply.appendBE16(0)
-        reply.appendBE32(25)
-        reply.appendBE16(-1)
-        reply.appendBE32(-1)
-        reply.appendBE16(0)
-        wire.endFrame(reply, d0)
+            // Pre-built RowDescription(id, name) + 1 DataRow("42", "Alice") + CommandComplete + ReadyForQuery
+            var reply = bytes.builder(128)
+            val d0 = wire.beginFrame(reply, 84) // 'T' RowDescription
+            reply.appendBE16(2)
+            wire.appendCStr(reply, "id")
+            reply.appendBE32(0)
+            reply.appendBE16(0)
+            reply.appendBE32(23)
+            reply.appendBE16(4)
+            reply.appendBE32(-1)
+            reply.appendBE16(0)
+            wire.appendCStr(reply, "name")
+            reply.appendBE32(0)
+            reply.appendBE16(0)
+            reply.appendBE32(25)
+            reply.appendBE16(-1)
+            reply.appendBE32(-1)
+            reply.appendBE16(0)
+            wire.endFrame(reply, d0)
 
-        val dr = wire.beginFrame(reply, 68) // 'D' DataRow
-        reply.appendBE16(2)
-        reply.appendBE32(2)
-        reply.appendText("42")
-        reply.appendBE32(5)
-        reply.appendText("Alice")
-        wire.endFrame(reply, dr)
+            val dr = wire.beginFrame(reply, 68) // 'D' DataRow
+            reply.appendBE16(2)
+            reply.appendBE32(2)
+            reply.appendText("42")
+            reply.appendBE32(5)
+            reply.appendText("Alice")
+            wire.endFrame(reply, dr)
 
-        val cc = wire.beginFrame(reply, 67) // 'C' CommandComplete
-        wire.appendCStr(reply, "SELECT 1")
-        wire.endFrame(reply, cc)
+            val cc = wire.beginFrame(reply, 67) // 'C' CommandComplete
+            wire.appendCStr(reply, "SELECT 1")
+            wire.endFrame(reply, cc)
 
-        val rfq = wire.beginFrame(reply, 90) // 'Z' ReadyForQuery('I')
-        reply.append(73u8)
-        wire.endFrame(reply, rfq)
+            val rfq = wire.beginFrame(reply, 90) // 'Z' ReadyForQuery('I')
+            reply.append(73u8)
+            wire.endFrame(reply, rfq)
 
-        while (readClientTag(st) == 81) { // 'Q' Simple Query
-            sendBytes(st, reply)
+            // Buffered request/reply loop (mirrors real PostgreSQL backend buffered I/O
+            // so both sequential 1-by-1 and pipelined batches work cleanly).
+            val repPtr = reply.rawData()
+            val repLen = reply.sizeLong()
+            var out = bytes.builder(65536)
+            var rlen = 0L
+            var rpos = 0L
+            var running = true
+            while (running) {
+                if (rlen - rpos < 5L) {
+                    if (rpos > 0L) {
+                        Memory.move(rbuf, Memory.offset(rbuf, rpos), rlen - rpos)
+                        rlen -= rpos
+                        rpos = 0L
+                    }
+                    val k = socket.plainRecv(st, Memory.offset(rbuf, rlen), 65536L - rlen).orElse(0L)
+                    if (k <= 0L) { break }
+                    rlen += k
+                    continue
+                }
+                var batch = 0
+                while (rlen - rpos >= 5L) {
+                    val tag = rbuf.asPtr<UByte>()[rpos] as Int
+                    val total = wire.readBE32(rbuf, rpos + 1L)
+                    val fsz = 1L + total
+                    if (total < 4L || fsz > 65536L) {
+                        running = false
+                        break
+                    }
+                    if (rlen - rpos < fsz) {
+                        if (rpos > 0L) {
+                            Memory.move(rbuf, Memory.offset(rbuf, rpos), rlen - rpos)
+                            rlen -= rpos
+                            rpos = 0L
+                        }
+                        val k = socket.plainRecv(st, Memory.offset(rbuf, rlen), 65536L - rlen).orElse(0L)
+                        if (k <= 0L) { running = false; break }
+                        rlen += k
+                        break
+                    }
+                    rpos += fsz
+                    if (tag == 81) {
+                        batch += 1
+                    } else if (tag == 88) {
+                        running = false
+                        break
+                    }
+                }
+                if (batch == 1) {
+                    socket.plainSend(st, repPtr, repLen).catch { _ -> }
+                } else if (batch > 1) {
+                    out.clear()
+                    var c = 0
+                    while (c < batch) {
+                        out.appendRaw(repPtr, repLen)
+                        c += 1
+                    }
+                    sendBytes(st, out)
+                }
+            }
         }
     }
+    Memory.free(rbuf)
     socket.stateClose(st).catch { _ -> }
     net.closeListener(own l).catch { _ -> }
 }
@@ -113,7 +151,7 @@ unsafe fun runBench(port: Int, iters: Int): Unit ! String {
     val url = "host=127.0.0.1 port=${port} dbname=bench user=bench sslmode=disable"
     val db = pg.connect(url)?
 
-    // 1. db.read (flat Table representation: lowest allocation overhead)
+    // 1. db.read (flat Table representation)
     var acc = 0
     val t0 = Time.now()
     var i = 0
@@ -125,9 +163,9 @@ unsafe fun runBench(port: Int, iters: Int): Unit ! String {
     val readMs = Time.now().minus(t0).millis()
     val readQps = if (readMs > 0L) { ((iters as Double) * 1000.0) / (readMs as Double) } else { 0.0 }
     val readUs = ((readMs as Double) * 1000.0) / (iters as Double)
-    println("[vern-pg TCP] db.read:  ${iters} queries in ${readMs} ms (${readUs} us/q, ${readQps} q/s, rows=${acc})")
+    println("[vern-pg TCP] db.read:         ${iters} queries in ${readMs} ms (${readUs} us/q, ${readQps} q/s, rows=${acc})")
 
-    // 2. db.query (List<Row> representation: copies column names per row)
+    // 2. db.query (List<Row> representation)
     var acc2 = 0
     val t1 = Time.now()
     var j = 0
@@ -139,7 +177,43 @@ unsafe fun runBench(port: Int, iters: Int): Unit ! String {
     val queryMs = Time.now().minus(t1).millis()
     val queryQps = if (queryMs > 0L) { ((iters as Double) * 1000.0) / (queryMs as Double) } else { 0.0 }
     val queryUs = ((queryMs as Double) * 1000.0) / (iters as Double)
-    println("[vern-pg TCP] db.query: ${iters} queries in ${queryMs} ms (${queryUs} us/q, ${queryQps} q/s, rows=${acc2})")
+    println("[vern-pg TCP] db.query:        ${iters} queries in ${queryMs} ms (${queryUs} us/q, ${queryQps} q/s, rows=${acc2})")
+
+    // 3. db.forEachView (sequential TCP, zero-copy transient RowView)
+    var acc3 = 0
+    val t2 = Time.now()
+    var k = 0
+    while (k < iters) {
+        acc3 += db.forEachView("SELECT id, name FROM users WHERE id = 42", { row ->
+            if (row.size() == 2) { }
+        })?
+        k += 1
+    }
+    val viewMs = Time.now().minus(t2).millis()
+    val viewQps = if (viewMs > 0L) { ((iters as Double) * 1000.0) / (viewMs as Double) } else { 0.0 }
+    val viewUs = ((viewMs as Double) * 1000.0) / (iters as Double)
+    println("[vern-pg TCP] db.forEachView:  ${iters} queries in ${viewMs} ms (${viewUs} us/q, ${viewQps} q/s, rows=${acc3})")
+
+    // 4. db.pipelineView (PG v3 pipeline mode + zero-copy transient RowView)
+    var acc4 = 0L
+    val t3 = vern_mono_ns()
+    val pipedRows = db.pipelineView({ row ->
+        acc4 += row.long(0).orElse(0L)
+    }, { p ->
+        var m = 0
+        while (m < iters) {
+            p.sendView("SELECT id, name FROM users WHERE id = 42", { row ->
+                acc4 += row.long(0).orElse(0L)
+            })?
+            m += 1
+        }
+    }, window = 512)?
+    val pipeNs = vern_mono_ns() - t3
+    val pipeMs = (pipeNs as Double) / 1000000.0
+    val pipeQps = if (pipeNs > 0L) { ((iters as Double) * 1000000000.0) / (pipeNs as Double) } else { 0.0 }
+    val pipeUs = (pipeNs as Double) / ((iters as Double) * 1000.0)
+    if (acc4 == 0L) { println("unreachable") }
+    println("[vern-pg TCP] db.pipelineView: ${iters} queries in ${pipeMs} ms (${pipeUs} us/q, ${pipeQps} q/s, rows=${pipedRows})")
 }
 
 fun main(): Unit {
