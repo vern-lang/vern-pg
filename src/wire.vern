@@ -14,9 +14,10 @@ import bytes
 // [44] transaction status (Int: 'I', 'T', 'E'; 0 before the first 'Z')
 // [48] notification queue (Address, 0 = empty) [56] its length [64] its capacity
 // [72] reusable write buffer (Address)         [80] write buffer capacity (Long)
+// [88] write buffer queued length (Long)
 
 pub unsafe fun newConn(st: Address, useTls: Bool): Address {
-    val c = Memory.alloc(88L)
+    val c = Memory.alloc(96L)
     Memory.write<Address>(c, 0L, own st)
     Memory.write<Address>(c, 8L, own Memory.alloc(65536L))
     Memory.write<Long>(c, 16L, own 65536L)
@@ -29,8 +30,17 @@ pub unsafe fun newConn(st: Address, useTls: Bool): Address {
     Memory.write<Long>(c, 64L, own 0L)
     Memory.write<Address>(c, 72L, own Memory.alloc(4096L))
     Memory.write<Long>(c, 80L, own 4096L)
+    Memory.write<Long>(c, 88L, own 0L)
     return c
 }
+
+pub unsafe fun bufPtr(c: Address): Address = Memory.read<Address>(c, 8L)
+pub unsafe fun bufLen(c: Address): Long = Memory.read<Long>(c, 24L)
+pub unsafe fun bufPos(c: Address): Long = Memory.read<Long>(c, 32L)
+pub unsafe fun setBufPos(c: Address, pos: Long): Unit { Memory.write<Long>(c, 32L, own pos) }
+pub unsafe fun setTxStatus(c: Address, st: Int): Unit { Memory.write<Int>(c, 44L, own st) }
+pub unsafe fun writeLen(c: Address): Long = Memory.read<Long>(c, 88L)
+pub unsafe fun writeClear(c: Address): Unit { Memory.write<Long>(c, 88L, own 0L) }
 
 pub unsafe fun socketOf(c: Address): Address = Memory.read<Address>(c, 0L)
 
@@ -113,10 +123,7 @@ pub unsafe fun send(c: Address, b: bytes.ByteBuilder): Unit ! String = sendAll(c
 // Raw write into the notification queue (block managed by `enqueue`, capacity already
 // checked): big-endian 32-bit integer at byte [n], then [m] bytes of [src].
 unsafe fun putBE32(buf: Address, n: Long, v: Long): Long {
-    Memory.write<UByte>(buf, n, own ((v shr 24) and 255L) as UByte)
-    Memory.write<UByte>(buf, n + 1L, own ((v shr 16) and 255L) as UByte)
-    Memory.write<UByte>(buf, n + 2L, own ((v shr 8) and 255L) as UByte)
-    Memory.write<UByte>(buf, n + 3L, own (v and 255L) as UByte)
+    Memory.writeUnaligned<Int>(buf, n, own (v as Int).swapBytes())
     return n + 4L
 }
 
@@ -143,7 +150,7 @@ unsafe fun putRaw(buf: Address, n: Long, src: Address, m: Long): Unit {
 
 // Simple query ('Q' + text + zero), sent in one call using the reusable write buffer.
 pub unsafe fun sendSimple(c: Address, sql: String): Unit ! String {
-    val slen = sql.size() as Long
+    val slen = sql.sizeLong()
     val total = slen + 6L
     val buf = writeBufFor(c, total)
     Memory.write<UByte>(buf, 0L, own 81u8)
@@ -151,6 +158,44 @@ pub unsafe fun sendSimple(c: Address, sql: String): Unit ! String {
     putRaw(buf, 5L, sql.rawData(), slen)
     Memory.write<UByte>(buf, 5L + slen, own 0u8)
     sendAll(c, buf, total)?
+}
+
+// Appends a simple query ('Q' + text + zero) to the connection's reusable write buffer
+// without sending yet (used by Pipeline mode to batch multiple queries in one syscall).
+pub unsafe fun queueSimple(c: Address, sql: String): Unit {
+    val slen = sql.sizeLong()
+    val wlen = Memory.read<Long>(c, 88L)
+    val total = wlen + slen + 6L
+    val buf = writeBufFor(c, total)
+    Memory.write<UByte>(buf, wlen, own 81u8)
+    val _at = putBE32(buf, wlen + 1L, slen + 5L)
+    putRaw(buf, wlen + 5L, sql.rawData(), slen)
+    Memory.write<UByte>(buf, wlen + 5L + slen, own 0u8)
+    Memory.write<Long>(c, 88L, own total)
+}
+
+// Appends raw bytes from a ByteBuilder to the connection's reusable write buffer.
+pub unsafe fun queueBuilder(c: Address, b: bytes.ByteBuilder): Unit {
+    val n = b.sizeLong()
+    if (n <= 0L) {
+        return ()
+    }
+    val wlen = Memory.read<Long>(c, 88L)
+    val total = wlen + n
+    val buf = writeBufFor(c, total)
+    putRaw(buf, wlen, b.rawData(), n)
+    Memory.write<Long>(c, 88L, own total)
+}
+
+// Flushes all queued bytes from the reusable write buffer in a single sendAll call.
+pub unsafe fun flushWrite(c: Address): Unit ! String {
+    val wlen = Memory.read<Long>(c, 88L)
+    if (wlen <= 0L) {
+        return ()
+    }
+    val buf = Memory.read<Address>(c, 72L)
+    Memory.write<Long>(c, 88L, own 0L)
+    sendAll(c, buf, wlen)?
 }
 
 // Frame read from the buffer. The body is a borrow (nothing to free), valid until the
@@ -168,6 +213,10 @@ pub fun Frame.drop(): Unit = ()
 // Ensures [needed] readable bytes from the position: compacts the buffer, grows it if a
 // frame exceeds its capacity, then reads the socket. Received bytes are counted as they
 // arrive, so nothing is lost after a timeout.
+pub unsafe fun ensure(c: Address, needed: Long): Unit ! String {
+    refill(c, needed)?
+}
+
 unsafe fun refill(c: Address, needed: Long): Unit ! String {
     var pos = Memory.read<Long>(c, 32L)
     var len = Memory.read<Long>(c, 24L)
@@ -245,6 +294,10 @@ pub unsafe fun drainToReady(c: Address): Unit ! String {
 
 // Notification queue: a sequence of [BE32 length][body of an 'A' frame].
 
+pub unsafe fun enqueueNotif(c: Address, body: Address, n: Long): Unit {
+    enqueue(c, body, n)
+}
+
 unsafe fun enqueue(c: Address, body: Address, n: Long): Unit {
     var q = Memory.read<Address>(c, 48L)
     val len = Memory.read<Long>(c, 56L)
@@ -282,23 +335,12 @@ pub unsafe fun dequeue(c: Address): Bytes? {
 
 // Big-endian 32-bit integer read at [o] (signed: a NULL in DataRow is -1).
 pub unsafe fun readBE32(p: Address, o: Long): Long {
-    var v = 0L
-    var i = 0L
-    while (i < 4L) {
-        v = (v shl 8) or ((Memory.read<UByte>(p, o + i) as Int) as Long)
-        i += 1L
-    }
-    if (v > 0x7FFFFFFFL) {
-        v = v - 0x100000000L
-    }
-    return v
+    return (Memory.readUnaligned<Int>(p, o).swapBytes()) as Long
 }
 
 // Big-endian 16-bit integer read at [o].
 pub unsafe fun readBE16(p: Address, o: Long): Int {
-    val a = Memory.read<UByte>(p, o) as Int
-    val b = Memory.read<UByte>(p, o + 1L) as Int
-    return (a shl 8) or b
+    return (Memory.readUnaligned<UShort>(p, o).swapBytes()) as Int
 }
 
 // Zero-terminated text read at [o] in a body of [end] bytes, with its size zero included.
@@ -309,19 +351,31 @@ pub struct Pair {
 }
 
 pub unsafe fun readCStr(p: Address, o: Long, end: Long): Pair ! String {
-    var n = 0L
-    while (o + n < end && Memory.read<UByte>(p, o + n) != 0) {
-        n += 1L
-    }
-    if (o + n >= end) {
+    if (o >= end) {
         fail "invalid frame from the server: text without final zero"
     }
-    return Pair { a = stringFrom(Memory.offset(p, o), n), b = n + 1L }
+    val start = Memory.offset(p, o)
+    val z = libc.memchr(start, 0, end - o)
+    if (z.isNull()) {
+        fail "invalid frame from the server: text without final zero"
+    }
+    val n = Memory.distance(z, start)
+    return Pair { a = stringFrom(start, n), b = n + 1L }
 }
 
 // New String copied from the [n] bytes of [p], without UTF-8 validation: the session uses
 // client_encoding=UTF8 and the text protocol never carries a zero byte.
+// Uses Vern's inline SSO encoding for 0..7 byte strings (zero heap allocation).
 pub unsafe fun stringFrom(p: Address, n: Long): String {
+    if (n <= 7L) {
+        val slot = Memory.stackAlloc<Long>(1L)
+        slot.asPtr<Long>().write(own 0L)
+        if (n > 0L) {
+            Memory.move(Memory.offset(slot, 1L), p, n)
+        }
+        slot.asPtr<UByte>()[0L] = ((n shl 3) or 4L) as UByte
+        return slot.asPtr<String>().read()
+    }
     val buf = Memory.stringBuffer(n + 1L)
     Memory.move(buf, p, n)
     return Memory.stringFinish(buf, n)
@@ -330,25 +384,51 @@ pub unsafe fun stringFrom(p: Address, n: Long): String {
 // Message of an ErrorResponse ('E'): fields (one type byte, zero-terminated text), the list
 // ends with a zero byte. Returns "message (code XXXXX)".
 pub unsafe fun parseError(body: Address, len: Long): String ! String {
+    val bp = body.asPtr<UByte>()
     var cur = 0L
-    var message = ""
-    var code = ""
+    var msgOff = -1L
+    var msgLen = 0L
+    var codeOff = -1L
+    var codeLen = 0L
     while (cur < len) {
-        val key = Memory.read<UByte>(body, cur) as Int
+        val key = bp[cur] as Int
         cur += 1L
         if (key == 0) {
             break
         }
-        val pr = readCStr(body, cur, len)?
-        cur += pr.b
-        if (key == 77) {
-            message = pr.a
-        } else if (key == 67) {
-            code = pr.a
+        if (cur >= len) {
+            fail "invalid frame from the server: text without final zero"
         }
+        val start = Memory.offset(body, cur)
+        val z = libc.memchr(start, 0, len - cur)
+        if (z.isNull()) {
+            fail "invalid frame from the server: text without final zero"
+        }
+        val n = Memory.distance(z, start)
+        if (key == 77) {
+            msgOff = cur
+            msgLen = n
+        } else if (key == 67) {
+            codeOff = cur
+            codeLen = n
+        }
+        cur += n + 1L
     }
-    if (code == "") {
-        return message
+    if (codeOff < 0L || codeLen == 0L) {
+        if (msgOff < 0L) {
+            return ""
+        }
+        return stringFrom(Memory.offset(body, msgOff), msgLen)
     }
-    return "${message} (code ${code})"
+    val mlen = if (msgOff < 0L) { 0L } else { msgLen }
+    val total = mlen + 8L + codeLen
+    val out = Memory.stringBuffer(total + 1L)
+    if (mlen > 0L) {
+        Memory.move(out, Memory.offset(body, msgOff), mlen)
+    }
+    val sep = " (code "
+    Memory.move(Memory.offset(out, mlen), sep.rawData(), 7L)
+    Memory.move(Memory.offset(out, mlen + 7L), Memory.offset(body, codeOff), codeLen)
+    out.asPtr<UByte>()[mlen + 7L + codeLen] = 41u8
+    return Memory.stringFinish(out, total)
 }

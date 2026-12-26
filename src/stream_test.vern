@@ -1,0 +1,232 @@
+// Tests for zero-copy RowView/CellView streaming (`forEachView`) and PostgreSQL v3
+// Pipeline mode (`pipeline`, `pipelineView`) over a real loopback PG v3 socket (no
+// external PostgreSQL server needed).
+import testing
+import net
+import net.socket
+import bytes
+import wire
+import vern_pg as pg
+
+unsafe fun srvSend(st: Address, b: bytes.ByteBuilder): Unit {
+    socket.plainSend(st, b.rawData(), b.sizeLong()).catch { _ -> }
+}
+
+unsafe fun srvStartup(st: Address): Bool {
+    var hdr = bytes.builder(4)
+    hdr.resize(4)
+    var got = 0L
+    while (got < 4L) {
+        val k = socket.plainRecv(st, Memory.offset(hdr.rawDataMut(), got), 4L - got).orElse(0L)
+        if (k <= 0L) { return false }
+        got += k
+    }
+    val slen = wire.readBE32(hdr.rawData(), 0L)
+    if (slen < 8L) { return false }
+    var rest = bytes.builder((slen - 4L) as Int)
+    rest.resize((slen - 4L) as Int)
+    var g2 = 0L
+    while (g2 < slen - 4L) {
+        val k = socket.plainRecv(st, Memory.offset(rest.rawDataMut(), g2), (slen - 4L) - g2).orElse(0L)
+        if (k <= 0L) { return false }
+        g2 += k
+    }
+    var init = bytes.builder(32)
+    val a0 = wire.beginFrame(init, 82)
+    init.appendBE32(0)
+    wire.endFrame(init, a0)
+    val r0 = wire.beginFrame(init, 90)
+    init.append(73u8)
+    wire.endFrame(init, r0)
+    srvSend(st, init)
+    return true
+}
+
+unsafe fun appendRowReply(mut out: bytes.ByteBuilder, idText: String, name: String?, note: String?): Unit {
+    val dr = wire.beginFrame(out, 68)
+    out.appendBE16(3)
+    out.appendBE32(idText.size())
+    out.appendText(idText)
+    if (name == null) {
+        out.appendBE32(-1)
+    } else {
+        out.appendBE32(name.size())
+        out.appendText(name)
+    }
+    if (note == null) {
+        out.appendBE32(-1)
+    } else {
+        out.appendBE32(note.size())
+        out.appendText(note)
+    }
+    wire.endFrame(out, dr)
+    val cc = wire.beginFrame(out, 67)
+    wire.appendCStr(out, "SELECT 1")
+    wire.endFrame(out, cc)
+    val rfq = wire.beginFrame(out, 90)
+    out.append(73u8)
+    wire.endFrame(out, rfq)
+}
+
+unsafe fun appendErrReply(mut out: bytes.ByteBuilder, code: String, msg: String): Unit {
+    val er = wire.beginFrame(out, 69)
+    out.append(83u8)
+    wire.appendCStr(out, "ERROR")
+    out.append(67u8)
+    wire.appendCStr(out, code)
+    out.append(77u8)
+    wire.appendCStr(out, msg)
+    out.append(0u8)
+    wire.endFrame(out, er)
+    val rfq = wire.beginFrame(out, 90)
+    out.append(73u8)
+    wire.endFrame(out, rfq)
+}
+
+unsafe fun mockPipelineServer(own l: net.TcpListener): Unit {
+    val tcp = l.accept().orPanic("accept")
+    tcp.setNoDelay(true).catch { _ -> }
+    val st = net.intoRaw(own tcp)
+    if (srvStartup(st)) {
+        val rbuf = Memory.alloc(65536L)
+        var rlen = 0L
+        var rpos = 0L
+        var out = bytes.builder(4096)
+        var running = true
+        while (running) {
+            if (rlen - rpos < 5L) {
+                if (rpos > 0L) {
+                    Memory.move(rbuf, Memory.offset(rbuf, rpos), rlen - rpos)
+                    rlen -= rpos
+                    rpos = 0L
+                }
+                val k = socket.plainRecv(st, Memory.offset(rbuf, rlen), 65536L - rlen).orElse(0L)
+                if (k <= 0L) { break }
+                rlen += k
+                continue
+            }
+            out.clear()
+            while (rlen - rpos >= 5L) {
+                val tag = rbuf.asPtr<UByte>()[rpos] as Int
+                val total = wire.readBE32(rbuf, rpos + 1L)
+                val fsz = 1L + total
+                if (rlen - rpos < fsz) {
+                    break
+                }
+                val body = Memory.offset(rbuf, rpos + 5L)
+                val bodyLen = total - 4L
+                rpos += fsz
+                if (tag == 81) {
+                    val sql = wire.readCStr(body, 0L, bodyLen).orPanic("sql").a
+                    if (sql == "ERR") {
+                        appendErrReply(out, "42601", "syntax error")
+                    } else if (sql == "WIDE") {
+                        // 70 columns (> 64 stack limit) to test heap fallback
+                        val dr = wire.beginFrame(out, 68)
+                        out.appendBE16(70)
+                        var j = 0
+                        while (j < 70) {
+                            val t = j.toString()
+                            out.appendBE32(t.size())
+                            out.appendText(t)
+                            j += 1
+                        }
+                        wire.endFrame(out, dr)
+                        val rfq = wire.beginFrame(out, 90)
+                        out.append(73u8)
+                        wire.endFrame(out, rfq)
+                    } else {
+                        appendRowReply(out, "42", "Alice", null)
+                    }
+                } else if (tag == 88) {
+                    running = false
+                    break
+                }
+            }
+            if (!out.isEmpty()) {
+                srvSend(st, out)
+            }
+        }
+        Memory.free(rbuf)
+    }
+    socket.stateClose(st).catch { _ -> }
+    net.closeListener(own l).catch { _ -> }
+}
+
+@test fun rowViewAndPipeline(): Unit ! String {
+    unsafe {
+        val l = net.listen("127.0.0.1", 0).orPanic("listen")
+        val port = l.port()
+        val srv = spawn { mockPipelineServer(own l) }
+        val db = pg.connect("host=127.0.0.1 port=${port} dbname=t user=t sslmode=disable")?
+
+        // 1. Single query zero-copy RowView + CellView
+        var gotId = 0
+        var gotAlice = false
+        var gotNull = false
+        var gotCellText = ""
+        val n1 = db.forEachView("SELECT 1", { row ->
+            testing.assertEquals(row.size(), 3)
+            gotId = row.int(0).orPanic("int")
+            gotAlice = row.equalsText(1, "Alice")
+            gotNull = row.isNull(2)
+            gotCellText = row.withCell(1, { cell ->
+                testing.assertEquals(cell.size(), 5)
+                testing.assertEquals(cell.byteAt(0) as Int, 65)
+                cell.text()
+            })
+        })?
+        testing.assertEquals(n1, 1)
+        testing.assertEquals(gotId, 42)
+        testing.assertTrue(gotAlice)
+        testing.assertTrue(gotNull)
+        testing.assertEquals(gotCellText, "Alice")
+
+        // 2. Wide row (> 64 columns) heap fallback + zero leaks under ASan
+        var wideSum = 0
+        val nw = db.forEachView("WIDE", { row ->
+            testing.assertEquals(row.size(), 70)
+            wideSum = row.int(0).orPanic("0") + row.int(69).orPanic("69")
+        })?
+        testing.assertEquals(nw, 1)
+        testing.assertEquals(wideSum, 69)
+
+        // 3. Pipelining 1,000 queries across bounded windows
+        var sumIds = 0L
+        var rowCount = 0
+        val total = db.pipelineView({ row ->
+            sumIds += row.long(0).orElse(0L)
+            if (row.equalsText(1, "Alice")) {
+                rowCount += 1
+            }
+        }, { p ->
+            var i = 0
+            while (i < 1000) {
+                p.sendView("SELECT 1", { row ->
+                    sumIds += row.long(0).orElse(0L)
+                    if (row.equalsText(1, "Alice")) {
+                        rowCount += 1
+                    }
+                })?
+                i += 1
+            }
+        }, window = 128)?
+        testing.assertEquals(total, 1000)
+        testing.assertEquals(rowCount, 1000)
+        testing.assertEquals(sumIds, 42000L)
+
+        // 4. Pipeline error keeps connection in phase and usable
+        val err = db.pipeline({ p ->
+            p.queue("SELECT 1")
+            p.queue("ERR")
+            p.queue("SELECT 1")
+            val _ = p.flush()?
+        }).errorOrNull()
+        testing.assertContains(err ?: "", "syntax error (code 42601)")
+        val after = db.forEachView("SELECT 1", { _ -> })?
+        testing.assertEquals(after, 1)
+
+        pg.close(own db)?
+        srv.await()
+    }
+}

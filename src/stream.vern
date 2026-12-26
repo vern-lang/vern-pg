@@ -1,0 +1,468 @@
+// stream: zero-copy borrowed views (`RowView`, `CellView`) and PostgreSQL v3 pipelining
+// (`Pipeline`). Uses Vern's `transient` second-class structs so borrowed wire-buffer
+// pointers are compile-time verified never to escape their callback — zero heap allocation,
+// zero GC, zero lifetimes. Internal module: re-exported through `vern_pg`.
+
+import bytes
+import wire
+import query
+
+@extern(lib = "c")
+fun memcmp(a: Address, b: Address, n: Long): Int
+
+// Parses an ASCII base-10 signed 64-bit integer directly from raw wire bytes [p, p+n[.
+unsafe fun parseLongRaw(p: Address, n: Long): Long ! String {
+    if (n <= 0L) {
+        fail "cannot parse empty cell as integer"
+    }
+    val bp = p.asPtr<UByte>()
+    var i = 0L
+    var neg = false
+    if (bp[0L] == 45u8) {
+        neg = true
+        i = 1L
+    } else if (bp[0L] == 43u8) {
+        i = 1L
+    }
+    if (i >= n) {
+        fail "invalid integer cell: '${wire.stringFrom(p, n)}'"
+    }
+    var acc = 0L
+    while (i < n) {
+        val d = (bp[i] as Int) - 48
+        if (d < 0 || d > 9) {
+            fail "invalid integer cell: '${wire.stringFrom(p, n)}'"
+        }
+        acc = acc * 10L + (d as Long)
+        i += 1L
+    }
+    return if (neg) { -acc } else { acc }
+}
+
+// Zero-copy borrowed view over one column cell inside the connection's receive buffer.
+pub transient struct CellView {
+    val data: Address
+    pub val len: Long
+    pub val isNull: Bool
+}
+
+pub fun CellView.size(): Int = if (this.isNull) { 0 } else { this.len as Int }
+
+pub fun CellView.isEmpty(): Bool = this.isNull || this.len == 0L
+
+pub fun CellView.text(): String {
+    if (this.isNull) {
+        return ""
+    }
+    return unsafe { wire.stringFrom(this.data, this.len) }
+}
+
+pub fun CellView.equalsText(s: String): Bool {
+    if (this.isNull || this.len != s.sizeLong()) {
+        return false
+    }
+    if (this.len == 0L) {
+        return true
+    }
+    return unsafe { memcmp(this.data, s.rawData(), this.len) == 0 }
+}
+
+pub fun CellView.toLong(): Long ! String {
+    if (this.isNull) {
+        fail "cannot parse NULL cell as Long"
+    }
+    return unsafe { parseLongRaw(this.data, this.len)? }
+}
+
+pub fun CellView.toInt(): Int ! String {
+    val v = this.toLong()?
+    if (v < -2147483648L || v > 2147483647L) {
+        fail "integer cell out of Int range: ${v}"
+    }
+    return v as Int
+}
+
+pub fun CellView.byteAt(i: Int): UByte {
+    if (this.isNull || i < 0 || (i as Long) >= this.len) {
+        panic("CellView.byteAt: index ${i} out of bounds (len=${this.len})")
+    }
+    return unsafe { this.data.asPtr<UByte>()[i as Long] }
+}
+
+pub unsafe fun CellView.rawData(): Address = this.data
+
+// Zero-copy borrowed view over a single PostgreSQL DataRow directly inside the connection's
+// receive buffer. O(1) random access to every column with zero heap allocation per row.
+pub transient struct RowView {
+    val body: Address
+    val offs: Address
+    val lens: Address
+    pub val columnCount: Int
+}
+
+fun checkCol(i: Int, nc: Int): Unit {
+    if (i < 0 || i >= nc) {
+        panic("RowView: column index ${i} out of bounds (columnCount=${nc})")
+    }
+}
+
+pub fun RowView.size(): Int = this.columnCount
+
+pub fun RowView.isNull(i: Int): Bool {
+    checkCol(i, this.columnCount)
+    return unsafe { this.lens.asPtr<Long>()[i as Long] < 0L }
+}
+
+pub fun RowView.byteLen(i: Int): Long {
+    checkCol(i, this.columnCount)
+    val l = unsafe { this.lens.asPtr<Long>()[i as Long] }
+    return if (l < 0L) { 0L } else { l }
+}
+
+// Materializes column [i] as an owned String (inline SSO for <= 7 bytes, zero heap alloc).
+pub fun RowView.text(i: Int): String {
+    checkCol(i, this.columnCount)
+    return unsafe {
+        val l = this.lens.asPtr<Long>()[i as Long]
+        if (l < 0L) {
+            return ""
+        }
+        val o = this.offs.asPtr<Long>()[i as Long]
+        wire.stringFrom(Memory.offset(this.body, o), l)
+    }
+}
+
+// Zero-allocation equality check against [s] directly inside the wire buffer.
+pub fun RowView.equalsText(i: Int, s: String): Bool {
+    checkCol(i, this.columnCount)
+    return unsafe {
+        val l = this.lens.asPtr<Long>()[i as Long]
+        if (l < 0L || l != s.sizeLong()) {
+            return false
+        }
+        if (l == 0L) {
+            return true
+        }
+        val o = this.offs.asPtr<Long>()[i as Long]
+        memcmp(Memory.offset(this.body, o), s.rawData(), l) == 0
+    }
+}
+
+// Zero-allocation ASCII integer parsing directly from the wire buffer.
+pub fun RowView.long(i: Int): Long ! String {
+    checkCol(i, this.columnCount)
+    return unsafe {
+        val l = this.lens.asPtr<Long>()[i as Long]
+        if (l < 0L) {
+            fail "column ${i} is NULL"
+        }
+        val o = this.offs.asPtr<Long>()[i as Long]
+        parseLongRaw(Memory.offset(this.body, o), l)?
+    }
+}
+
+pub fun RowView.int(i: Int): Int ! String {
+    val v = this.long(i)?
+    if (v < -2147483648L || v > 2147483647L) {
+        fail "column ${i} out of Int range: ${v}"
+    }
+    return v as Int
+}
+
+pub fun <T> RowView.withCell(i: Int, f: (CellView) -> T): T {
+    checkCol(i, this.columnCount)
+    val l = unsafe { this.lens.asPtr<Long>()[i as Long] }
+    if (l < 0L) {
+        return f(CellView { data = unsafe { Memory.nullAddress() }, len = 0L, isNull = true })
+    }
+    val o = unsafe { this.offs.asPtr<Long>()[i as Long] }
+    return f(CellView { data = unsafe { Memory.offset(this.body, o) }, len = l, isNull = false })
+}
+
+pub unsafe fun RowView.rawCell(i: Int): Address {
+    checkCol(i, this.columnCount)
+    val o = this.offs.asPtr<Long>()[i as Long]
+    return Memory.offset(this.body, o)
+}
+
+fun corruptFrame(what: String): String = "invalid ${what} frame from the server (truncated or corrupt)"
+
+// Drains [expectedReady] complete query cycles ('Z' ReadyForQuery frames), streaming
+// every DataRow zero-copy into [onRow] using a stack-allocated column index table.
+pub unsafe fun drainViews(c: Address, expectedReady: Int, onRow: (RowView) -> Unit): Int ! String {
+    if (expectedReady <= 0) {
+        return 0
+    }
+    val stackOffs = Memory.stackAlloc<Long>(64L)
+    val stackLens = Memory.stackAlloc<Long>(64L)
+    var heapCap = 0L
+    var heapOffs = Memory.nullAddress()
+    var heapLens = Memory.nullAddress()
+    var rows = 0
+    var ready = 0
+    var failed = false
+    var failure = ""
+    var buf = wire.bufPtr(c)
+    var end = wire.bufLen(c)
+    var pos = wire.bufPos(c)
+    while (ready < expectedReady) {
+        if (end - pos < 5L) {
+            wire.setBufPos(c, pos)
+            val err = wire.ensure(c, 5L).errorOrNull()
+            if (err != null) {
+                if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                fail err
+            }
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val tag = buf.asPtr<UByte>()[pos] as Int
+        val total = wire.readBE32(buf, pos + 1L)
+        if (total < 4L || total > 1073741824L) {
+            wire.setBufPos(c, pos)
+            if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+            fail "invalid frame from the server: length ${total}"
+        }
+        val len = total - 4L
+        val fsz = 5L + len
+        if (end - pos < fsz) {
+            wire.setBufPos(c, pos)
+            val err = wire.ensure(c, fsz).errorOrNull()
+            if (err != null) {
+                if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                fail err
+            }
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val body = Memory.offset(buf, pos + 5L)
+        pos += fsz
+        if (tag == 68) {
+            // 'D' DataRow
+            if (len < 2L) {
+                wire.setBufPos(c, pos)
+                if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                fail corruptFrame("DataRow")
+            }
+            val nc = wire.readBE16(body, 0L)
+            var offs = stackOffs
+            var lens = stackLens
+            if (nc > 64) {
+                val need = nc as Long
+                if (need > heapCap) {
+                    if (heapCap > 0L) {
+                        Memory.free(heapOffs)
+                        Memory.free(heapLens)
+                    }
+                    heapOffs = Memory.alloc(need * 8L)
+                    heapLens = Memory.alloc(need * 8L)
+                    heapCap = need
+                }
+                offs = heapOffs
+                lens = heapLens
+            }
+            val op = offs.asPtr<Long>()
+            val lp = lens.asPtr<Long>()
+            var cur = 2L
+            var j = 0L
+            val ncl = nc as Long
+            while (j < ncl) {
+                if (cur + 4L > len) {
+                    wire.setBufPos(c, pos)
+                    if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                    fail corruptFrame("DataRow")
+                }
+                val l = wire.readBE32(body, cur)
+                cur += 4L
+                op[j] = cur
+                lp[j] = l
+                if (l >= 0L) {
+                    if (cur + l > len) {
+                        wire.setBufPos(c, pos)
+                        if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                        fail corruptFrame("DataRow")
+                    }
+                    cur += l
+                }
+                j += 1L
+            }
+            onRow(RowView { body = body, offs = offs, lens = lens, columnCount = nc })
+            rows += 1
+        } else if (tag == 90) {
+            if (len >= 1L) {
+                wire.setTxStatus(c, body.asPtr<UByte>()[0L] as Int)
+            }
+            ready += 1
+        } else if (tag == 69) {
+            if (!failed) {
+                failure = wire.parseError(body, len).catch { err ->
+                    wire.setBufPos(c, pos)
+                    if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                    fail err
+                }
+                failed = true
+            }
+        } else if (tag == 65) {
+            wire.enqueueNotif(c, body, len)
+        } else if (tag == 71) {
+            wire.setBufPos(c, pos)
+            val cfErr = query.copyFail(c, "COPY FROM STDIN: use `copyFrom`").errorOrNull()
+            if (cfErr != null) {
+                if (heapCap > 0L) { Memory.free(heapOffs); Memory.free(heapLens) }
+                fail cfErr
+            }
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+    }
+    wire.setBufPos(c, pos)
+    if (heapCap > 0L) {
+        Memory.free(heapOffs)
+        Memory.free(heapLens)
+    }
+    if (failed) {
+        fail failure
+    }
+    return rows
+}
+
+// Single simple query ('Q') with zero-copy RowView streaming.
+pub unsafe fun eachViewSimple(c: Address, sql: String, onRow: (RowView) -> Unit): Int ! String {
+    wire.sendSimple(c, sql)?
+    return drainViews(c, 1, onRow)?
+}
+
+// Single parameterized query (extended protocol) with zero-copy RowView streaming.
+pub unsafe fun eachViewExtended(c: Address, sql: String, params: List<String?>, onRow: (RowView) -> Unit): Int ! String {
+    val b = query.buildExtended(sql, params)
+    wire.send(c, b)?
+    return drainViews(c, 1, onRow)?
+}
+
+// PostgreSQL v3 Pipeline: queues multiple queries into the connection's reusable write
+// buffer and flushes them in a single network send, reading all replies in one continuous
+// buffered stream. `transient` guarantees at compile time it cannot outlive `db.pipeline`.
+// Layout of `state` (3 Longs on runPipeline's stack): [0] queued, [1] totalRows, [2] window.
+pub transient struct Pipeline {
+    val heap: Address
+    val state: Address
+}
+
+pub fun Pipeline.pending(): Int = unsafe { this.state.asPtr<Long>()[0L] as Int }
+
+pub fun Pipeline.rowCount(): Int = unsafe { this.state.asPtr<Long>()[1L] as Int }
+
+pub unsafe fun Pipeline.shouldFlush(): Bool {
+    val sp = this.state.asPtr<Long>()
+    return sp[0L] >= sp[2L] || wire.writeLen(this.heap) >= 32768L
+}
+
+// Appends a simple query ('Q') to the pipeline write buffer (zero allocation).
+pub unsafe fun Pipeline.queue(sql: String): Unit {
+    wire.queueSimple(this.heap, sql)
+    val sp = this.state.asPtr<Long>()
+    sp[0L] = sp[0L] + 1L
+}
+
+// Appends a parameterized extended-protocol query (Parse+Bind+Describe+Execute+Sync).
+pub unsafe fun Pipeline.queue(sql: String, params: List<String?>): Unit {
+    val b = query.buildExtended(sql, params)
+    wire.queueBuilder(this.heap, b)
+    val sp = this.state.asPtr<Long>()
+    sp[0L] = sp[0L] + 1L
+}
+
+// Appends a prepared statement execution (Bind+[Describe]+Execute+Sync).
+pub unsafe fun Pipeline.queuePrepared(name: String, params: List<String?>, describe: Bool = false): Unit {
+    var b = bytes.builder(64 + name.size() + params.size() * 16)
+    query.writeBind(b, name, params)
+    query.writeDescribeExecuteSync(b, describe)
+    wire.queueBuilder(this.heap, b)
+    val sp = this.state.asPtr<Long>()
+    sp[0L] = sp[0L] + 1L
+}
+
+// Flushes all queued queries in one send and streams every DataRow zero-copy to [onRow].
+pub unsafe fun Pipeline.flushView(onRow: (RowView) -> Unit): Int ! String {
+    val sp = this.state.asPtr<Long>()
+    val n = sp[0L] as Int
+    if (n <= 0) {
+        return 0
+    }
+    sp[0L] = 0L
+    wire.flushWrite(this.heap)?
+    val r = drainViews(this.heap, n, onRow)?
+    sp[1L] = sp[1L] + (r as Long)
+    return r
+}
+
+// Flushes all queued queries and returns the number of DataRows received.
+pub unsafe fun Pipeline.flush(): Int ! String {
+    return this.flushView({ _ -> })?
+}
+
+// Queues [sql] and automatically flushes when the pipeline window or 32 KB write buffer
+// fills up (deadlock-free for arbitrarily many queries).
+pub unsafe fun Pipeline.sendView(sql: String, onRow: (RowView) -> Unit): Unit ! String {
+    this.queue(sql)
+    if (this.shouldFlush()) {
+        this.flushView(onRow)?
+    }
+}
+
+// Runs a pipeline block, flushing any remaining queued queries on exit.
+pub unsafe fun runPipeline(c: Address, body: (Pipeline) -> Unit ! String, window: Int): Int ! String {
+    wire.writeClear(c)
+    val state = Memory.stackAlloc<Long>(3L)
+    val sp = state.asPtr<Long>()
+    sp[0L] = 0L
+    sp[1L] = 0L
+    sp[2L] = if (window > 0) { window as Long } else { 256L }
+    body(Pipeline { heap = c, state = state }).catch { e ->
+        val rem = sp[0L] as Int
+        if (rem > 0) {
+            sp[0L] = 0L
+            wire.flushWrite(c).catch { _ -> }
+            val _ = drainViews(c, rem, { _ -> }).orElse(0)
+        }
+        fail e
+    }
+    val rem = sp[0L] as Int
+    if (rem > 0) {
+        sp[0L] = 0L
+        wire.flushWrite(c)?
+        val r = drainViews(c, rem, { _ -> })?
+        sp[1L] = sp[1L] + (r as Long)
+    }
+    return sp[1L] as Int
+}
+
+// Runs a pipeline block, flushing any remaining queued queries into [onRow] on exit.
+pub unsafe fun runPipelineView(c: Address, onRow: (RowView) -> Unit, body: (Pipeline) -> Unit ! String, window: Int): Int ! String {
+    wire.writeClear(c)
+    val state = Memory.stackAlloc<Long>(3L)
+    val sp = state.asPtr<Long>()
+    sp[0L] = 0L
+    sp[1L] = 0L
+    sp[2L] = if (window > 0) { window as Long } else { 256L }
+    body(Pipeline { heap = c, state = state }).catch { e ->
+        val rem = sp[0L] as Int
+        if (rem > 0) {
+            sp[0L] = 0L
+            wire.flushWrite(c).catch { _ -> }
+            val _ = drainViews(c, rem, { _ -> }).orElse(0)
+        }
+        fail e
+    }
+    val rem = sp[0L] as Int
+    if (rem > 0) {
+        sp[0L] = 0L
+        wire.flushWrite(c)?
+        val r = drainViews(c, rem, onRow)?
+        sp[1L] = sp[1L] + (r as Long)
+    }
+    return sp[1L] as Int
+}

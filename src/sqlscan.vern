@@ -1,162 +1,220 @@
-// sqlscan: client-side lexical scan of SQL. Pure (String and Bytes only, no @unsafe).
+// sqlscan: client-side lexical scan of SQL.
 // `bytesOfHexText` decodes a bytea cell received as text ("\x" + hex).
 // Internal module: its API may change, use vern_pg instead.
 
-import bytes
+import sys.libc
+
+// Special SQL trigger bytes: 34 '"', 36 '$', 39 '\'', 45 '-', 47 '/'.
+const val SCAN_SPECIAL: List<UByte> = listOf(
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+)
+
+// 256-entry hex nibble table (-1 = invalid, 0..15 = value), in read-only memory.
+pub const val HEX_LUT: List<Int> = listOf(
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+)
 
 fun isDigit(c: Int): Bool = c >= 48 && c <= 57
 
-fun isLetter(c: Int): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+fun isTagChar(c: Int): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
 
-// Dollar-quote tag character: letter, digit or '_'. A tag never starts with a digit: a $
-// followed by a digit is a parameter.
-fun isTagChar(c: Int): Bool = isLetter(c) || isDigit(c) || c == 95
-
-// Does sql[start..start+len] occur at position i of sql? (Zero allocation.)
-fun matchSliceAt(sql: String, i: Int, start: Int, len: Int): Bool {
-    if (i + len > sql.size()) {
+unsafe fun matchSliceRaw(raw: Address, size: Long, i: Long, start: Long, len: Long): Bool {
+    if (i + len > size) {
         return false
     }
-    var k = 0
+    val bp = raw.asPtr<UByte>()
+    var k = 0L
     while (k < len) {
-        if (sql.byteAt(i + k) != sql.byteAt(start + k)) {
+        if (bp[i + k] != bp[start + k]) {
             return false
         }
-        k += 1
+        k += 1L
     }
     return true
 }
 
-// Counts the $n references outside literals using tight inner loops (zero allocation).
+// Counts the $n references outside literals using tight raw-pointer loops (zero allocation).
 // Skipped: '...' strings ('' is an escaped quote), "..." identifiers (""), -- line
 // comments, /* */ block comments (not nested, as in PostgreSQL) and dollar quotes $tag$
 // ... $tag$ (tag: letters, digits, _, not starting with a digit; $$ is allowed).
 pub fun countParams(sql: String): Int {
-    var count = 0
-    val size = sql.size()
-    var i = 0
-    while (i < size) {
-        val c = sql.byteAt(i) as Int
-        if (c == 39) {
-            // ': string literal ('' is escaped)
-            i += 1
-            while (i < size) {
-                if ((sql.byteAt(i) as Int) == 39) {
-                    if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 39) {
-                        i += 2
-                    } else {
-                        i += 1
-                        break
+    return unsafe {
+        val raw = sql.rawData()
+        val bp = raw.asPtr<UByte>()
+        val sp = SCAN_SPECIAL.rawData().asPtr<UByte>()
+        val size = sql.sizeLong()
+        var count = 0
+        var i = 0L
+        while (i < size) {
+            while (i < size && sp[bp[i] as Long] == 0u8) {
+                i += 1L
+            }
+            if (i >= size) {
+                break
+            }
+            val c = bp[i] as Int
+            if (c == 36) {
+                val j = i + 1L
+                if (j < size && isDigit(bp[j] as Int)) {
+                    count += 1
+                    var k = j + 1L
+                    while (k < size && isDigit(bp[k] as Int)) {
+                        k += 1L
                     }
+                    i = k
                 } else {
-                    i += 1
-                }
-            }
-        } else if (c == 34) {
-            // ": quoted identifier ("" is escaped)
-            i += 1
-            while (i < size) {
-                if ((sql.byteAt(i) as Int) == 34) {
-                    if (i + 1 < size && (sql.byteAt(i + 1) as Int) == 34) {
-                        i += 2
-                    } else {
-                        i += 1
-                        break
+                    var k = j
+                    while (k < size && isTagChar(bp[k] as Int)) {
+                        k += 1L
                     }
-                } else {
-                    i += 1
-                }
-            }
-        } else if (c == 45 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 45) {
-            // --: line comment up to \n
-            i += 2
-            while (i < size && (sql.byteAt(i) as Int) != 10) {
-                i += 1
-            }
-            if (i < size) {
-                i += 1
-            }
-        } else if (c == 47 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 42) {
-            // /*: block comment (not nested, as in PostgreSQL)
-            i += 2
-            while (i < size) {
-                if ((sql.byteAt(i) as Int) == 42 && i + 1 < size && (sql.byteAt(i + 1) as Int) == 47) {
-                    i += 2
-                    break
-                }
-                i += 1
-            }
-        } else if (c == 36) {
-            val j = i + 1
-            if (j < size && isDigit(sql.byteAt(j) as Int)) {
-                count += 1
-                var k = j + 1
-                while (k < size && isDigit(sql.byteAt(k) as Int)) {
-                    k += 1
-                }
-                i = k
-            } else {
-                var k = j
-                while (k < size && isTagChar(sql.byteAt(k) as Int)) {
-                    k += 1
-                }
-                if (k < size && (sql.byteAt(k) as Int) == 36) {
-                    val dStart = i
-                    val dLen = k + 1 - i
-                    i = k + 1
-                    while (i < size) {
-                        if ((sql.byteAt(i) as Int) == 36 && matchSliceAt(sql, i, dStart, dLen)) {
-                            i += dLen
-                            break
+                    if (k < size && (bp[k] as Int) == 36) {
+                        val dStart = i
+                        val dLen = k + 1L - i
+                        i = k + 1L
+                        while (i < size) {
+                            val hit = libc.memchr(Memory.offset(raw, i), 36, size - i)
+                            if (hit.isNull()) {
+                                i = size
+                                break
+                            }
+                            i = Memory.distance(hit, raw)
+                            if (matchSliceRaw(raw, size, i, dStart, dLen)) {
+                                i += dLen
+                                break
+                            }
+                            i += 1L
                         }
-                        i += 1
+                    } else {
+                        i += 1L
                     }
-                } else {
-                    i += 1
                 }
+            } else if (c == 39) {
+                // ': string literal ('' is escaped)
+                i += 1L
+                while (i < size) {
+                    val hit = libc.memchr(Memory.offset(raw, i), 39, size - i)
+                    if (hit.isNull()) {
+                        i = size
+                        break
+                    }
+                    i = Memory.distance(hit, raw)
+                    if (i + 1L < size && (bp[i + 1L] as Int) == 39) {
+                        i += 2L
+                    } else {
+                        i += 1L
+                        break
+                    }
+                }
+            } else if (c == 34) {
+                // ": quoted identifier ("" is escaped)
+                i += 1L
+                while (i < size) {
+                    val hit = libc.memchr(Memory.offset(raw, i), 34, size - i)
+                    if (hit.isNull()) {
+                        i = size
+                        break
+                    }
+                    i = Memory.distance(hit, raw)
+                    if (i + 1L < size && (bp[i + 1L] as Int) == 34) {
+                        i += 2L
+                    } else {
+                        i += 1L
+                        break
+                    }
+                }
+            } else if (c == 45 && i + 1L < size && (bp[i + 1L] as Int) == 45) {
+                // --: line comment up to \n
+                i += 2L
+                val hit = libc.memchr(Memory.offset(raw, i), 10, size - i)
+                i = if (hit.isNull()) { size } else { Memory.distance(hit, raw) + 1L }
+            } else if (c == 47 && i + 1L < size && (bp[i + 1L] as Int) == 42) {
+                // /*: block comment (not nested, as in PostgreSQL)
+                i += 2L
+                while (i < size) {
+                    val hit = libc.memchr(Memory.offset(raw, i), 42, size - i)
+                    if (hit.isNull()) {
+                        i = size
+                        break
+                    }
+                    i = Memory.distance(hit, raw)
+                    if (i + 1L < size && (bp[i + 1L] as Int) == 47) {
+                        i += 2L
+                        break
+                    }
+                    i += 1L
+                }
+            } else {
+                i += 1L
             }
-        } else {
-            i += 1
         }
+        count
     }
-    return count
 }
 
-fun hexNibble(c: Int): Int {
-    if (c >= 48 && c <= 57) {
-        return c - 48
-    }
-    if (c >= 97 && c <= 102) {
-        return c - 87
-    }
-    if (c >= 65 && c <= 70) {
-        return c - 55
-    }
-    return -1
-}
-
-// Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"), without
-// allocating an intermediate substring.
+// Decodes a bytea cell received as text: "\x" + hex (e.g. "\xdeadbeef"), using a static
+// 256-entry lookup table and a single exact-sized allocation.
 pub fun bytesOfHexText(s: String): Bytes ! String {
-    val n = s.size()
-    if (n < 2 || (s.byteAt(0) as Int) != 92 || (s.byteAt(1) as Int) != 120) {
+    val n = s.sizeLong()
+    if (n < 2L) {
         fail "unexpected bytea format (expected \\x...)"
     }
-    val hexLen = n - 2
-    if (hexLen % 2 != 0) {
-        fail "invalid bytea hex length"
-    }
-    val outLen = hexLen / 2
-    var out = bytes.builder(outLen)
-    var i = 2
-    while (i < n) {
-        val hi = hexNibble(s.byteAt(i) as Int)
-        val lo = hexNibble(s.byteAt(i + 1) as Int)
-        if (hi < 0 || lo < 0) {
-            fail "invalid bytea hex digit"
+    return unsafe {
+        val bp = s.rawData().asPtr<UByte>()
+        if (bp[0L] != 92u8 || bp[1L] != 120u8) {
+            fail "unexpected bytea format (expected \\x...)"
         }
-        out.append(((hi * 16) + lo) as UByte)
-        i += 2
+        val hexLen = n - 2L
+        if ((hexLen and 1L) != 0L) {
+            fail "invalid bytea hex length"
+        }
+        val outLen = hexLen shr 1
+        val cap = if (outLen > 0L) { outLen } else { 1L }
+        val out = Memory.alloc(cap)
+        val dp = out.asPtr<UByte>()
+        val lut = HEX_LUT.rawData().asPtr<Int>()
+        var i = 2L
+        var j = 0L
+        while (i < n) {
+            val hi = lut[bp[i] as Long]
+            val lo = lut[bp[i + 1L] as Long]
+            if ((hi or lo) < 0) {
+                Memory.free(out)
+                fail "invalid bytea hex digit"
+            }
+            dp[j] = ((hi shl 4) or lo) as UByte
+            i += 2L
+            j += 1L
+        }
+        Memory.bytesFinish(out, outLen)
     }
-    return unsafe { out.take() }
 }

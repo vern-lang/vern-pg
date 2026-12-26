@@ -4,11 +4,16 @@
 
 import wire
 import query
+import stream
 import sqlscan
 import conninfo
 import session
 import pgcopy
 import notify
+
+pub typealias RowView = stream.RowView
+pub typealias CellView = stream.CellView
+pub typealias Pipeline = stream.Pipeline
 
 // Open connection: holds the wire block, freed by Droppable.
 pub struct Connection : Droppable {
@@ -149,8 +154,128 @@ unsafe fun readOn(c: Address, sql: String): Table ! String {
     var columns = mutableListOf<String>()
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
-    val r = query.runSimple(c, sql, columns, values, nulls)?
-    return Table { columns = columns, values = values, nulls = nulls, rowCount = r.rows }
+    val n = query.readTableSimple(c, sql, columns, values, nulls)?
+    return Table { columns = columns, values = values, nulls = nulls, rowCount = n }
+}
+
+// Parses a simple query directly into List<Row>, avoiding the intermediate flat Table
+// and per-cell double String copy/drop.
+unsafe fun querySimpleDirect(c: Address, sql: String): List<Row> ! String {
+    wire.sendSimple(c, sql)?
+    var columns = mutableListOf<String>()
+    var rows = mutableListOf<Row>()
+    var failure = ""
+    var failed = false
+    var done = false
+    var buf = wire.bufPtr(c)
+    var end = wire.bufLen(c)
+    var pos = wire.bufPos(c)
+    while (!done) {
+        if (end - pos < 5L) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, 5L)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val tag = buf.asPtr<UByte>()[pos] as Int
+        val total = wire.readBE32(buf, pos + 1L)
+        if (total < 4L || total > 1073741824L) {
+            wire.setBufPos(c, pos)
+            fail "invalid frame from the server: length ${total}"
+        }
+        val len = total - 4L
+        val fsz = 5L + len
+        if (end - pos < fsz) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, fsz)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val body = Memory.offset(buf, pos + 5L)
+        pos += fsz
+        if (tag == 68) {
+            if (len < 2L) {
+                wire.setBufPos(c, pos)
+                fail "invalid DataRow frame from the server (truncated or corrupt)"
+            }
+            val nc = wire.readBE16(body, 0L)
+            var vals = mutableListOf<String>()
+            var nulls = mutableListOf<Bool>()
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                if (cur + 4L > len) {
+                    wire.setBufPos(c, pos)
+                    fail "invalid DataRow frame from the server (truncated or corrupt)"
+                }
+                val l = wire.readBE32(body, cur)
+                cur += 4L
+                if (l < 0L) {
+                    vals.add("")
+                    nulls.add(true)
+                } else {
+                    if (cur + l > len) {
+                        wire.setBufPos(c, pos)
+                        fail "invalid DataRow frame from the server (truncated or corrupt)"
+                    }
+                    vals.add(own wire.stringFrom(Memory.offset(body, cur), l))
+                    nulls.add(false)
+                    cur += l
+                }
+                j += 1
+            }
+            rows.add(own Row { values = vals, names = copy columns, nulls = nulls })
+        } else if (tag == 84) {
+            if (len < 2L) {
+                wire.setBufPos(c, pos)
+                fail "invalid RowDescription frame from the server (truncated or corrupt)"
+            }
+            val nc = wire.readBE16(body, 0L)
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                val pr = wire.readCStr(body, cur, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
+                columns.add(pr.a)
+                cur += pr.b + 18L
+                if (cur > len) {
+                    wire.setBufPos(c, pos)
+                    fail "invalid RowDescription frame from the server (truncated or corrupt)"
+                }
+                j += 1
+            }
+        } else if (tag == 90) {
+            if (len >= 1L) {
+                wire.setTxStatus(c, body.asPtr<UByte>()[0L] as Int)
+            }
+            done = true
+        } else if (tag == 69) {
+            if (!failed) {
+                failure = wire.parseError(body, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
+                failed = true
+            }
+        } else if (tag == 65) {
+            wire.enqueueNotif(c, body, len)
+        } else if (tag == 71) {
+            wire.setBufPos(c, pos)
+            query.copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+    }
+    wire.setBufPos(c, pos)
+    if (failed) {
+        fail failure
+    }
+    return rows
 }
 
 unsafe fun readParams(c: Address, sql: String, params: List<String?>): Table ! String {
@@ -200,7 +325,7 @@ pub unsafe fun Connection.exec(sql: String, params: List<String?>): Unit ! Strin
 
 // All rows of the result.
 pub unsafe fun Connection.query(sql: String): List<Row> ! String {
-    return rowsOf(readOn(this.heap, sql)?)
+    return querySimpleDirect(this.heap, sql)?
 }
 
 pub unsafe fun Connection.query(sql: String, params: List<String?>): List<Row> ! String {
@@ -215,8 +340,7 @@ pub unsafe fun Connection.read(sql: String): Table ! String {
 // Reuses [out]'s existing lists (zero List allocation across repeated queries).
 pub unsafe fun Connection.readInto(sql: String, mut out: Table): Unit ! String {
     out.clear()
-    val r = query.runSimple(this.heap, sql, out.columns, out.values, out.nulls)?
-    out.rowCount = r.rows
+    out.rowCount = query.readTableSimple(this.heap, sql, out.columns, out.values, out.nulls)?
 }
 
 pub unsafe fun Connection.read(sql: String, params: List<String?>): Table ! String {
@@ -227,6 +351,27 @@ pub unsafe fun Connection.read(sql: String, params: List<String?>): Table ! Stri
 pub unsafe fun Connection.forEachRow(sql: String, onRow: (List<String>, List<Bool>) -> Unit): Int ! String {
     val r = query.eachSimple(this.heap, sql, onRow)?
     return r.rows
+}
+
+// Zero-copy streaming: passes a transient `RowView` borrowing the wire read buffer directly.
+// Zero heap allocations per row; compile-time verified not to escape [onRow].
+pub unsafe fun Connection.forEachView(sql: String, onRow: (RowView) -> Unit): Int ! String {
+    return stream.eachViewSimple(this.heap, sql, onRow)?
+}
+
+pub unsafe fun Connection.forEachView(sql: String, params: List<String?>, onRow: (RowView) -> Unit): Int ! String {
+    return stream.eachViewExtended(this.heap, sql, params, onRow)?
+}
+
+// PostgreSQL v3 pipeline mode: batches queries into the connection write buffer and
+// drains replies in bounded windows (zero heap alloc per row with `flushView`/`sendView`).
+pub unsafe fun Connection.pipeline(body: (Pipeline) -> Unit ! String, window: Int = 256): Int ! String {
+    return stream.runPipeline(this.heap, body, window)?
+}
+
+// Convenience pipeline that flushes any remaining queued queries into [onRow] at block exit.
+pub unsafe fun Connection.pipelineView(onRow: (RowView) -> Unit, body: (Pipeline) -> Unit ! String, window: Int = 256): Int ! String {
+    return stream.runPipelineView(this.heap, onRow, body, window)?
 }
 
 // Named statement parsed once on the server, then run by execPrepared / readPrepared.
@@ -295,7 +440,7 @@ pub unsafe fun Transaction.exec(sql: String, params: List<String?>): Unit ! Stri
 }
 
 pub unsafe fun Transaction.query(sql: String): List<Row> ! String {
-    return rowsOf(readOn(this.heap, sql)?)
+    return querySimpleDirect(this.heap, sql)?
 }
 
 pub unsafe fun Transaction.query(sql: String, params: List<String?>): List<Row> ! String {
@@ -309,8 +454,7 @@ pub unsafe fun Transaction.read(sql: String): Table ! String {
 // Reuses [out]'s existing lists (zero List allocation across repeated queries).
 pub unsafe fun Transaction.readInto(sql: String, mut out: Table): Unit ! String {
     out.clear()
-    val r = query.runSimple(this.heap, sql, out.columns, out.values, out.nulls)?
-    out.rowCount = r.rows
+    out.rowCount = query.readTableSimple(this.heap, sql, out.columns, out.values, out.nulls)?
 }
 
 pub unsafe fun Transaction.read(sql: String, params: List<String?>): Table ! String {
@@ -321,6 +465,14 @@ pub unsafe fun Transaction.read(sql: String, params: List<String?>): Table ! Str
 pub unsafe fun Transaction.forEachRow(sql: String, onRow: (List<String>, List<Bool>) -> Unit): Int ! String {
     val r = query.eachSimple(this.heap, sql, onRow)?
     return r.rows
+}
+
+pub unsafe fun Transaction.forEachView(sql: String, onRow: (RowView) -> Unit): Int ! String {
+    return stream.eachViewSimple(this.heap, sql, onRow)?
+}
+
+pub unsafe fun Transaction.forEachView(sql: String, params: List<String?>, onRow: (RowView) -> Unit): Int ! String {
+    return stream.eachViewExtended(this.heap, sql, params, onRow)?
 }
 
 pub unsafe fun Transaction.execPrepared(name: String, params: List<String?>): Unit ! String {

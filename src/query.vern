@@ -27,7 +27,7 @@ fun valuesSize(params: List<String?>): Long {
     var t = 0L
     for (p in params) {
         if (p != null) {
-            t += 4L + (p.size() as Long)
+            t += 4L + p.sizeLong()
         } else {
             t += 4L
         }
@@ -36,7 +36,7 @@ fun valuesSize(params: List<String?>): Long {
 }
 
 // Appends a Bind (unnamed portal, statement [stmt], all text) to [b].
-fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Unit {
+pub fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Unit {
     val at = wire.beginFrame(b, 66)   // 'B'
     // body: portal "" + statement + formats (0) + values + result formats (0)
     wire.appendCStr(b, "")
@@ -56,7 +56,7 @@ fun writeBind(mut b: bytes.ByteBuilder, stmt: String, params: List<String?>): Un
 }
 
 // Describe of the unnamed portal ('D', 'P', ""), Execute for all its rows, then Sync.
-fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
+pub fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
     if (describe) {
         val d = wire.beginFrame(b, 68)
         b.append(80u8)
@@ -71,15 +71,8 @@ fun writeDescribeExecuteSync(mut b: bytes.ByteBuilder, describe: Bool): Unit {
     wire.endFrame(b, y)
 }
 
-// Query without parameters, simple protocol.
-pub unsafe fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
-    wire.sendSimple(c, sql)?
-    return readAnswer(c, columns, values, nulls)?
-}
-
-// Parameterized query, extended protocol: Parse (unnamed statement, types inferred by the
-// server), Bind, Describe, Execute, Sync, in one send.
-pub unsafe fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
+// Builds Parse+Bind+Describe+Execute+Sync for a parameterized query into [b].
+pub fun buildExtended(sql: String, params: List<String?>): bytes.ByteBuilder {
     checkParams(sql, params)
     var b = bytes.builder(64 + sql.size() + (valuesSize(params) as Int) + 32)
     val at = wire.beginFrame(b, 80)   // 'P'
@@ -89,6 +82,19 @@ pub unsafe fun runExtended(c: Address, sql: String, params: List<String?>, mut c
     wire.endFrame(b, at)
     writeBind(b, "", params)
     writeDescribeExecuteSync(b, true)
+    return b
+}
+
+// Query without parameters, simple protocol.
+pub unsafe fun runSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
+    wire.sendSimple(c, sql)?
+    return readAnswer(c, columns, values, nulls)?
+}
+
+// Parameterized query, extended protocol: Parse (unnamed statement, types inferred by the
+// server), Bind, Describe, Execute, Sync, in one send.
+pub unsafe fun runExtended(c: Address, sql: String, params: List<String?>, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
+    val b = buildExtended(sql, params)
     wire.send(c, b)?
     return readAnswer(c, columns, values, nulls)?
 }
@@ -121,22 +127,46 @@ pub unsafe fun runPrepared(c: Address, name: String, params: List<String?>, desc
     return readAnswer(c, columns, values, nulls)?
 }
 
-// Reads the answers up to ReadyForQuery ('Z') into the caller's lists. A server error
-// ('E') is returned after the 'Z', so the connection stays usable.
+// Reads the answers up to ReadyForQuery ('Z') into the caller's lists using a tight
+// in-buffer frame loop (avoids per-frame readAny/refill calls when frames are buffered).
 pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Raw ! String {
     var rows = 0
     var status = ""
     var failure = ""
     var failed = false
     var done = false
+    var buf = wire.bufPtr(c)
+    var end = wire.bufLen(c)
+    var pos = wire.bufPos(c)
     while (!done) {
-        val m = wire.readFrame(c)?
-        val tag = m.tag
-        val body = m.raw()
-        val len = m.len
+        if (end - pos < 5L) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, 5L)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val tag = buf.asPtr<UByte>()[pos] as Int
+        val total = wire.readBE32(buf, pos + 1L)
+        if (total < 4L || total > 1073741824L) {
+            wire.setBufPos(c, pos)
+            fail "invalid frame from the server: length ${total}"
+        }
+        val len = total - 4L
+        val fsz = 5L + len
+        if (end - pos < fsz) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, fsz)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val body = Memory.offset(buf, pos + 5L)
+        pos += fsz
         if (tag == 68) {
-            // 'D' DataRow: column count, then length (-1 = NULL) and text of each
+            // 'D' DataRow
             if (len < 2L) {
+                wire.setBufPos(c, pos)
                 fail corrupt("DataRow")
             }
             val nc = wire.readBE16(body, 0L)
@@ -144,6 +174,7 @@ pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: Lis
             var j = 0
             while (j < nc) {
                 if (cur + 4L > len) {
+                    wire.setBufPos(c, pos)
                     fail corrupt("DataRow")
                 }
                 val l = wire.readBE32(body, cur)
@@ -153,9 +184,10 @@ pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: Lis
                     nulls.add(true)
                 } else {
                     if (cur + l > len) {
+                        wire.setBufPos(c, pos)
                         fail corrupt("DataRow")
                     }
-                    values.add(wire.stringFrom(Memory.offset(body, cur), l))
+                    values.add(own wire.stringFrom(Memory.offset(body, cur), l))
                     nulls.add(false)
                     cur += l
                 }
@@ -163,47 +195,179 @@ pub unsafe fun readAnswer(c: Address, mut columns: List<String>, mut values: Lis
             }
             rows += 1
         } else if (tag == 84) {
-            // 'T' RowDescription: name of each column, followed by 18 bytes of description
+            // 'T' RowDescription
             if (len < 2L) {
+                wire.setBufPos(c, pos)
                 fail corrupt("RowDescription")
             }
             val nc = wire.readBE16(body, 0L)
             var cur = 2L
             var j = 0
             while (j < nc) {
-                val pr = wire.readCStr(body, cur, len)?
+                val pr = wire.readCStr(body, cur, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
                 columns.add(pr.a)
                 cur += pr.b + 18L
                 if (cur > len) {
+                    wire.setBufPos(c, pos)
                     fail corrupt("RowDescription")
                 }
                 j += 1
             }
+        } else if (tag == 90) {
+            // 'Z' ReadyForQuery
+            if (len >= 1L) {
+                wire.setTxStatus(c, body.asPtr<UByte>()[0L] as Int)
+            }
+            done = true
         } else if (tag == 67) {
-            // 'C' CommandComplete
-            val tagText = wire.readCStr(body, 0L, len)?
+            // 'C' CommandComplete: skip allocation when unused? Keep status for Raw.status.
+            val tagText = wire.readCStr(body, 0L, len).catch { e ->
+                wire.setBufPos(c, pos)
+                fail e
+            }
             status = tagText.a
         } else if (tag == 69) {
-            // 'E' ErrorResponse: kept until the 'Z'
             if (!failed) {
-                failure = wire.parseError(body, len)?
+                failure = wire.parseError(body, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
                 failed = true
             }
-        } else if (tag == 90) {
-            done = true
+        } else if (tag == 65) {
+            wire.enqueueNotif(c, body, len)
         } else if (tag == 71) {
-            // 'G' CopyInResponse to a plain query: COPY ... FROM STDIN is written with
-            // `copyFrom`. End the stream (CopyFail) to stay in phase.
+            wire.setBufPos(c, pos)
             copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
         }
-        // '1' ParseComplete, '2' BindComplete, 'n' NoData, 'I' EmptyQueryResponse,
-        // 's' PortalSuspended, 'S' ParameterStatus, 'N' NoticeResponse, 'H'/'d'/'c'
-        // (COPY TO STDOUT read by mistake): ignored
     }
+    wire.setBufPos(c, pos)
     if (failed) {
         fail failure
     }
     return Raw { rows = rows, status = status }
+}
+
+// Fast variant for `db.read` / `db.readInto` that skips allocating CommandComplete status.
+pub unsafe fun readTableSimple(c: Address, sql: String, mut columns: List<String>, mut values: List<String>, mut nulls: List<Bool>): Int ! String {
+    wire.sendSimple(c, sql)?
+    var rows = 0
+    var failure = ""
+    var failed = false
+    var done = false
+    var buf = wire.bufPtr(c)
+    var end = wire.bufLen(c)
+    var pos = wire.bufPos(c)
+    while (!done) {
+        if (end - pos < 5L) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, 5L)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val tag = buf.asPtr<UByte>()[pos] as Int
+        val total = wire.readBE32(buf, pos + 1L)
+        if (total < 4L || total > 1073741824L) {
+            wire.setBufPos(c, pos)
+            fail "invalid frame from the server: length ${total}"
+        }
+        val len = total - 4L
+        val fsz = 5L + len
+        if (end - pos < fsz) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, fsz)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val body = Memory.offset(buf, pos + 5L)
+        pos += fsz
+        if (tag == 68) {
+            if (len < 2L) {
+                wire.setBufPos(c, pos)
+                fail corrupt("DataRow")
+            }
+            val nc = wire.readBE16(body, 0L)
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                if (cur + 4L > len) {
+                    wire.setBufPos(c, pos)
+                    fail corrupt("DataRow")
+                }
+                val l = wire.readBE32(body, cur)
+                cur += 4L
+                if (l < 0L) {
+                    values.add("")
+                    nulls.add(true)
+                } else {
+                    if (cur + l > len) {
+                        wire.setBufPos(c, pos)
+                        fail corrupt("DataRow")
+                    }
+                    values.add(own wire.stringFrom(Memory.offset(body, cur), l))
+                    nulls.add(false)
+                    cur += l
+                }
+                j += 1
+            }
+            rows += 1
+        } else if (tag == 84) {
+            if (len < 2L) {
+                wire.setBufPos(c, pos)
+                fail corrupt("RowDescription")
+            }
+            val nc = wire.readBE16(body, 0L)
+            var cur = 2L
+            var j = 0
+            while (j < nc) {
+                val pr = wire.readCStr(body, cur, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
+                columns.add(pr.a)
+                cur += pr.b + 18L
+                if (cur > len) {
+                    wire.setBufPos(c, pos)
+                    fail corrupt("RowDescription")
+                }
+                j += 1
+            }
+        } else if (tag == 90) {
+            if (len >= 1L) {
+                wire.setTxStatus(c, body.asPtr<UByte>()[0L] as Int)
+            }
+            done = true
+        } else if (tag == 69) {
+            if (!failed) {
+                failure = wire.parseError(body, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
+                failed = true
+            }
+        } else if (tag == 65) {
+            wire.enqueueNotif(c, body, len)
+        } else if (tag == 71) {
+            wire.setBufPos(c, pos)
+            copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+    }
+    wire.setBufPos(c, pos)
+    if (failed) {
+        fail failure
+    }
+    return rows
 }
 
 // Simple protocol ('Q'), streaming one row at a time into reusable [values]/[nulls] lists.
@@ -213,18 +377,40 @@ pub unsafe fun eachSimple(c: Address, sql: String, onRow: (List<String>, List<Bo
     var values = mutableListOf<String>()
     var nulls = mutableListOf<Bool>()
     var rows = 0
-    var status = ""
     var failed = false
     var failure = ""
     var done = false
+    var buf = wire.bufPtr(c)
+    var end = wire.bufLen(c)
+    var pos = wire.bufPos(c)
     while (!done) {
-        val f = wire.readFrame(c)?
-        val tag = f.tag
-        val body = f.raw()
-        val len = f.len
+        if (end - pos < 5L) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, 5L)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val tag = buf.asPtr<UByte>()[pos] as Int
+        val total = wire.readBE32(buf, pos + 1L)
+        if (total < 4L || total > 1073741824L) {
+            wire.setBufPos(c, pos)
+            fail "invalid frame from the server: length ${total}"
+        }
+        val len = total - 4L
+        val fsz = 5L + len
+        if (end - pos < fsz) {
+            wire.setBufPos(c, pos)
+            wire.ensure(c, fsz)?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
+        }
+        val body = Memory.offset(buf, pos + 5L)
+        pos += fsz
         if (tag == 68) {
-            // 'D' DataRow
             if (len < 2L) {
+                wire.setBufPos(c, pos)
                 fail corrupt("DataRow")
             }
             val nc = wire.readBE16(body, 0L)
@@ -234,6 +420,7 @@ pub unsafe fun eachSimple(c: Address, sql: String, onRow: (List<String>, List<Bo
             var j = 0
             while (j < nc) {
                 if (cur + 4L > len) {
+                    wire.setBufPos(c, pos)
                     fail corrupt("DataRow")
                 }
                 val l = wire.readBE32(body, cur)
@@ -243,9 +430,10 @@ pub unsafe fun eachSimple(c: Address, sql: String, onRow: (List<String>, List<Bo
                     nulls.add(true)
                 } else {
                     if (cur + l > len) {
+                        wire.setBufPos(c, pos)
                         fail corrupt("DataRow")
                     }
-                    values.add(wire.stringFrom(Memory.offset(body, cur), l))
+                    values.add(own wire.stringFrom(Memory.offset(body, cur), l))
                     nulls.add(false)
                     cur += l
                 }
@@ -253,24 +441,34 @@ pub unsafe fun eachSimple(c: Address, sql: String, onRow: (List<String>, List<Bo
             }
             onRow(values, nulls)
             rows += 1
-        } else if (tag == 67) {
-            val tagText = wire.readCStr(body, 0L, len)?
-            status = tagText.a
+        } else if (tag == 90) {
+            if (len >= 1L) {
+                wire.setTxStatus(c, body.asPtr<UByte>()[0L] as Int)
+            }
+            done = true
         } else if (tag == 69) {
             if (!failed) {
-                failure = wire.parseError(body, len)?
+                failure = wire.parseError(body, len).catch { e ->
+                    wire.setBufPos(c, pos)
+                    fail e
+                }
                 failed = true
             }
-        } else if (tag == 90) {
-            done = true
+        } else if (tag == 65) {
+            wire.enqueueNotif(c, body, len)
         } else if (tag == 71) {
+            wire.setBufPos(c, pos)
             copyFail(c, "COPY FROM STDIN: use `copyFrom`")?
+            buf = wire.bufPtr(c)
+            end = wire.bufLen(c)
+            pos = wire.bufPos(c)
         }
     }
+    wire.setBufPos(c, pos)
     if (failed) {
         fail failure
     }
-    return Raw { rows = rows, status = status }
+    return Raw { rows = rows, status = "" }
 }
 
 // CopyFail ('f') with a message: the server aborts the COPY FROM STDIN in progress.

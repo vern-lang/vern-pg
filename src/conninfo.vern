@@ -3,6 +3,10 @@
 // Internal module: its API may change, use vern_pg instead.
 
 import io.fs
+import sys.libc
+import net.socket
+import sqlscan
+import wire
 
 // Resolved connection parameters.
 pub struct Params {
@@ -20,23 +24,90 @@ pub struct Params {
     pub val options: String
 }
 
-// libpq keys accepted but ignored here.
-fun ignoredKey(k: String): Bool =
-    k == "fallback_application_name" || k == "keepalives" || k == "keepalives_idle" ||
-    k == "keepalives_interval" || k == "keepalives_count" || k == "tcp_user_timeout" ||
-    k == "target_session_attrs" || k == "load_balance_hosts" || k == "gssencmode" ||
-    k == "sslcompression" || k == "sslsni" || k == "channel_binding" ||
-    k == "client_encoding" || k == "requirepeer" || k == "krbsrvname" || k == "sslpassword" ||
-    k == "sslcrl" || k == "sslcrldir" || k == "ssl_min_protocol_version" ||
-    k == "ssl_max_protocol_version" || k == "replication" || k == "gsslib" || k == "service"
+// Fast length-dispatched libpq key validator (avoids 37 sequential string comparisons).
+fun knownKey(k: String): Bool {
+    val n = k.size()
+    if (n == 4) {
+        return k == "host" || k == "port" || k == "user"
+    }
+    if (n == 6) {
+        return k == "dbname" || k == "sslkey" || k == "gsslib"
+    }
+    if (n == 7) {
+        return k == "sslmode" || k == "sslcert" || k == "options" || k == "service" || k == "sslsni"
+    }
+    if (n == 8) {
+        return k == "password" || k == "hostaddr" || k == "passfile"
+    }
+    if (n == 6 || n == 10) {
+        return k == "keepalives" || k == "gssencmode" || k == "sslcrl"
+    }
+    if (n == 11) {
+        return k == "sslrootcert" || k == "requirepeer" || k == "krbsrvname" || k == "sslpassword" || k == "replication"
+    }
+    if (n == 15) {
+        return k == "connect_timeout" || k == "channel_binding" || k == "client_encoding" || k == "keepalives_idle" || k == "sslcompression"
+    }
+    if (n == 16) {
+        return k == "application_name" || k == "tcp_user_timeout" || k == "keepalives_count"
+    }
+    return k == "sslsni" || k == "sslcrl" || k == "sslcrldir" || k == "krbsrvname" ||
+        k == "sslcompression" || k == "keepalives_interval" || k == "load_balance_hosts" ||
+        k == "target_session_attrs" || k == "ssl_min_protocol_version" ||
+        k == "ssl_max_protocol_version" || k == "fallback_application_name"
+}
 
-fun knownKey(k: String): Bool =
-    k == "host" || k == "hostaddr" || k == "port" || k == "dbname" || k == "user" ||
-    k == "password" || k == "passfile" || k == "sslmode" || k == "sslrootcert" ||
-    k == "sslcert" || k == "sslkey" || k == "connect_timeout" || k == "application_name" ||
-    k == "options" || ignoredKey(k)
+fun isSpaceByte(c: UByte): Bool = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
 
-fun isSpace(c: Int): Bool = c == 32 || c == 9 || c == 10 || c == 13
+// Single-pass percent decoder on a raw byte slice [p, p + n[.
+unsafe fun percentDecodeRaw(p: Address, n: Long): String ! String {
+    val pct = libc.memchr(p, 37, n)
+    if (pct.isNull()) {
+        return wire.stringFrom(p, n)
+    }
+    val bp = p.asPtr<UByte>()
+    val lut = sqlscan.HEX_LUT.rawData().asPtr<Int>()
+    val stack = Memory.stackAlloc<Long>(32L)
+    val heap = n > 256L
+    val dst = if (heap) { Memory.alloc(n) } else { stack }
+    val dp = dst.asPtr<UByte>()
+    var i = 0L
+    var outLen = 0L
+    while (i < n) {
+        val c = bp[i]
+        if (c == 37u8) {
+            if (i + 2L >= n) {
+                val tail = wire.stringFrom(Memory.offset(p, i + 1L), n - i - 1L)
+                if (heap) { Memory.free(dst) }
+                fail "invalid connection URI: '%${tail}' is not a %XX octet"
+            }
+            val hi = lut[bp[i + 1L] as Long]
+            val lo = lut[bp[i + 2L] as Long]
+            if ((hi or lo) < 0) {
+                if (heap) { Memory.free(dst) }
+                fail "invalid connection URI: non-hexadecimal %XX sequence in '${wire.stringFrom(p, n)}'"
+            }
+            dp[outLen] = ((hi shl 4) or lo) as UByte
+            outLen += 1L
+            i += 3L
+        } else {
+            dp[outLen] = c
+            outLen += 1L
+            i += 1L
+        }
+    }
+    val res = socket.textAt(dst, outLen).catch { _ ->
+        if (heap) { Memory.free(dst) }
+        fail "invalid connection URI: '${wire.stringFrom(p, n)}' is not valid UTF-8 once decoded"
+    }
+    if (heap) { Memory.free(dst) }
+    return res
+}
+
+// Decodes the %XX escapes of a URI part (the result must be valid UTF-8).
+pub fun percentDecode(s: String): String ! String {
+    return unsafe { percentDecodeRaw(s.rawData(), s.sizeLong())? }
+}
 
 // Parses [text] (key=value or URI form) into a key -> value map, without defaults.
 pub fun parse(text: String): Map<String, String> ! String {
@@ -44,179 +115,233 @@ pub fun parse(text: String): Map<String, String> ! String {
         return parseUri(text)?
     }
     var out = mutableMapOf<String, String>()
-    val n = text.size()
-    var i = 0
-    while (i < n) {
-        while (i < n && isSpace(text.byteAt(i) as Int)) {
-            i += 1
-        }
-        if (i >= n) {
-            break
-        }
-        val start = i
-        while (i < n && text.byteAt(i) as Int != 61 && !isSpace(text.byteAt(i) as Int)) {
-            i += 1
-        }
-        val key = text.substring(start, i)
-        while (i < n && isSpace(text.byteAt(i) as Int)) {
-            i += 1
-        }
-        if (i >= n || text.byteAt(i) as Int != 61) {
-            fail "invalid conninfo: '=' missing after '${key}' (expected form: `host=... dbname=... user=...`)"
-        }
-        i += 1
-        while (i < n && isSpace(text.byteAt(i) as Int)) {
-            i += 1
-        }
-        var value = ""
-        if (i < n && text.byteAt(i) as Int == 39) {
-            // quoted value: \' and \\ are escapes
-            i += 1
-            var from = i
-            var closed = false
-            while (i < n && !closed) {
-                val c = text.byteAt(i) as Int
-                if (c == 92 && i + 1 < n) {
-                    value = value + text.substring(from, i) + text.substring(i + 1, i + 2)
-                    i += 2
-                    from = i
-                } else if (c == 39) {
-                    value = value + text.substring(from, i)
-                    closed = true
-                    i += 1
+    unsafe {
+        val raw = text.rawData()
+        val bp = raw.asPtr<UByte>()
+        val n = text.sizeLong()
+        val scratch = Memory.stackAlloc<Long>(32L)
+        var i = 0L
+        while (i < n) {
+            while (i < n && isSpaceByte(bp[i])) {
+                i += 1L
+            }
+            if (i >= n) {
+                break
+            }
+            val start = i
+            while (i < n && bp[i] != 61u8 && !isSpaceByte(bp[i])) {
+                i += 1L
+            }
+            val key = wire.stringFrom(Memory.offset(raw, start), i - start)
+            while (i < n && isSpaceByte(bp[i])) {
+                i += 1L
+            }
+            if (i >= n || bp[i] != 61u8) {
+                fail "invalid conninfo: '=' missing after '${key}' (expected form: `host=... dbname=... user=...`)"
+            }
+            i += 1L
+            while (i < n && isSpaceByte(bp[i])) {
+                i += 1L
+            }
+            var value = ""
+            if (i < n && bp[i] == 39u8) {
+                // quoted value: \' and \\ are escapes
+                i += 1L
+                val vstart = i
+                var hasEsc = false
+                var closed = false
+                while (i < n) {
+                    val c = bp[i]
+                    if (c == 92u8 && i + 1L < n) {
+                        hasEsc = true
+                        i += 2L
+                    } else if (c == 39u8) {
+                        closed = true
+                        break
+                    } else {
+                        i += 1L
+                    }
+                }
+                if (!closed) {
+                    fail "invalid conninfo: unclosed quote in the value of '${key}'"
+                }
+                val vend = i
+                i += 1L
+                if (!hasEsc) {
+                    value = wire.stringFrom(Memory.offset(raw, vstart), vend - vstart)
                 } else {
-                    i += 1
+                    val vlen = vend - vstart
+                    val heap = vlen > 256L
+                    val dst = if (heap) { Memory.alloc(vlen) } else { scratch }
+                    val dp = dst.asPtr<UByte>()
+                    var k = vstart
+                    var w = 0L
+                    while (k < vend) {
+                        val c = bp[k]
+                        if (c == 92u8 && k + 1L < vend) {
+                            dp[w] = bp[k + 1L]
+                            w += 1L
+                            k += 2L
+                        } else {
+                            dp[w] = c
+                            w += 1L
+                            k += 1L
+                        }
+                    }
+                    value = wire.stringFrom(dst, w)
+                    if (heap) { Memory.free(dst) }
+                }
+            } else {
+                val vstart = i
+                var hasEsc = false
+                while (i < n && !isSpaceByte(bp[i])) {
+                    if (bp[i] == 92u8 && i + 1L < n) {
+                        hasEsc = true
+                        i += 2L
+                    } else {
+                        i += 1L
+                    }
+                }
+                val vend = i
+                if (!hasEsc) {
+                    value = wire.stringFrom(Memory.offset(raw, vstart), vend - vstart)
+                } else {
+                    val vlen = vend - vstart
+                    val heap = vlen > 256L
+                    val dst = if (heap) { Memory.alloc(vlen) } else { scratch }
+                    val dp = dst.asPtr<UByte>()
+                    var k = vstart
+                    var w = 0L
+                    while (k < vend) {
+                        val c = bp[k]
+                        if (c == 92u8 && k + 1L < vend) {
+                            dp[w] = bp[k + 1L]
+                            w += 1L
+                            k += 2L
+                        } else {
+                            dp[w] = c
+                            w += 1L
+                            k += 1L
+                        }
+                    }
+                    value = wire.stringFrom(dst, w)
+                    if (heap) { Memory.free(dst) }
                 }
             }
-            if (!closed) {
-                fail "invalid conninfo: unclosed quote in the value of '${key}'"
+            if (!knownKey(key)) {
+                fail "invalid conninfo: unknown option '${key}'"
             }
-        } else {
-            var from = i
-            while (i < n && !isSpace(text.byteAt(i) as Int)) {
-                if (text.byteAt(i) as Int == 92 && i + 1 < n) {
-                    value = value + text.substring(from, i) + text.substring(i + 1, i + 2)
-                    i += 2
-                    from = i
-                } else {
-                    i += 1
-                }
-            }
-            value = value + text.substring(from, i)
+            out.put(key, own value)
         }
-        if (!knownKey(key)) {
-            fail "invalid conninfo: unknown option '${key}'"
-        }
-        out.put(key, own value)
     }
     return out
 }
 
-// Decodes the %XX escapes of a URI part (the result must be valid UTF-8).
-pub fun percentDecode(s: String): String ! String {
-    if (!s.contains("%")) {
-        return s
+unsafe fun findByte(raw: Address, from: Long, stop: Long, b: Int): Long {
+    if (from >= stop) {
+        return -1L
     }
-    val parts = s.split("%")
-    var hex = Bytes.fromText(parts.get(0)).hex()
-    var k = 1
-    while (k < parts.size()) {
-        val p = parts.get(k)
-        if (p.size() < 2) {
-            fail "invalid connection URI: '%${p}' is not a %XX octet"
-        }
-        hex = hex + p.substring(0, 2) + Bytes.fromText(p.substring(2, p.size())).hex()
-        k += 1
+    val hit = libc.memchr(Memory.offset(raw, from), b, stop - from)
+    if (hit.isNull()) {
+        return -1L
     }
-    val bytes = Bytes.fromHex(hex).mapError({ e -> "invalid connection URI: non-hexadecimal %XX sequence in '${s}'" })?
-    return bytes.toText().mapError({ e -> "invalid connection URI: '${s}' is not valid UTF-8 once decoded" })?
-}
-
-// Index of the first byte [c] in [s] from [from], or -1.
-fun indexOf(s: String, c: Int, from: Int): Int {
-    var i = from
-    while (i < s.size()) {
-        if (s.byteAt(i) as Int == c) {
-            return i
-        }
-        i += 1
-    }
-    return -1
+    return Memory.distance(hit, raw)
 }
 
 fun parseUri(text: String): Map<String, String> ! String {
     var out = mutableMapOf<String, String>()
-    var rest = text.substring(indexOf(text, 58, 0) + 3, text.size())   // after "://"
-    val q = indexOf(rest, 63, 0)
-    var query = ""
-    if (q >= 0) {
-        query = rest.substring(q + 1, rest.size())
-        rest = rest.substring(0, q)
-    }
-    val slash = indexOf(rest, 47, 0)
-    var authority = rest
-    if (slash >= 0) {
-        val db = rest.substring(slash + 1, rest.size())
-        if (!db.isEmpty()) {
-            val dbnameValue = percentDecode(db)?
+    unsafe {
+        val raw = text.rawData()
+        val bp = raw.asPtr<UByte>()
+        val n = text.sizeLong()
+        val schemeEnd = findByte(raw, 0L, n, 58) + 3L // after "://"
+        val qPos = findByte(raw, schemeEnd, n, 63)    // '?'
+        val restEnd = if (qPos >= 0L) { qPos } else { n }
+        val slash = findByte(raw, schemeEnd, restEnd, 47) // '/'
+        val authEnd = if (slash >= 0L) { slash } else { restEnd }
+        if (slash >= 0L && slash + 1L < restEnd) {
+            val dbLen = restEnd - (slash + 1L)
+            val dbPtr = Memory.offset(raw, slash + 1L)
+            val dbnameValue = percentDecodeRaw(dbPtr, dbLen)?
             out.put("dbname", own dbnameValue)
         }
-        authority = rest.substring(0, slash)
-    }
-    val at = indexOf(authority, 64, 0)
-    var hostPort = authority
-    if (at >= 0) {
-        val userInfo = authority.substring(0, at)
-        hostPort = authority.substring(at + 1, authority.size())
-        val colon = indexOf(userInfo, 58, 0)
-        if (colon >= 0) {
-            val userValue = percentDecode(userInfo.substring(0, colon))?
-            out.put("user", own userValue)
-            val passwordValue = percentDecode(userInfo.substring(colon + 1, userInfo.size()))?
-            out.put("password", own passwordValue)
-        } else if (!userInfo.isEmpty()) {
-            val userValue = percentDecode(userInfo)?
-            out.put("user", own userValue)
-        }
-    }
-    var host = hostPort
-    var port = ""
-    if (hostPort.startsWith("[")) {
-        // IPv6 address in brackets
-        val close = indexOf(hostPort, 93, 0)
-        if (close < 0) {
-            fail "invalid connection URI: ']' missing after the IPv6 address"
-        }
-        host = hostPort.substring(1, close)
-        if (close + 1 < hostPort.size() && hostPort.byteAt(close + 1) as Int == 58) {
-            port = hostPort.substring(close + 2, hostPort.size())
-        }
-    } else {
-        val colon = indexOf(hostPort, 58, 0)
-        if (colon >= 0) {
-            host = hostPort.substring(0, colon)
-            port = hostPort.substring(colon + 1, hostPort.size())
-        }
-    }
-    if (!host.isEmpty()) {
-        val hostValue = percentDecode(host)?
-        out.put("host", own hostValue)
-    }
-    if (!port.isEmpty()) {
-        out.put("port", own port)
-    }
-    if (!query.isEmpty()) {
-        for (pair in query.split("&")) {
-            val eq = indexOf(pair, 61, 0)
-            if (eq < 0) {
-                fail "invalid connection URI: '=' missing in parameter '${pair}'"
+        val at = findByte(raw, schemeEnd, authEnd, 64) // '@'
+        var hpStart = schemeEnd
+        if (at >= 0L) {
+            hpStart = at + 1L
+            val colon = findByte(raw, schemeEnd, at, 58) // ':'
+            if (colon >= 0L) {
+                val uPtr = Memory.offset(raw, schemeEnd)
+                val uLen = colon - schemeEnd
+                val userValue = percentDecodeRaw(uPtr, uLen)?
+                out.put("user", own userValue)
+                val pPtr = Memory.offset(raw, colon + 1L)
+                val pLen = at - (colon + 1L)
+                val passwordValue = percentDecodeRaw(pPtr, pLen)?
+                out.put("password", own passwordValue)
+            } else if (at > schemeEnd) {
+                val uPtr = Memory.offset(raw, schemeEnd)
+                val uLen = at - schemeEnd
+                val userValue = percentDecodeRaw(uPtr, uLen)?
+                out.put("user", own userValue)
             }
-            val key = pair.substring(0, eq)
-            if (!knownKey(key)) {
-                fail "invalid connection URI: unknown option '${key}'"
+        }
+        var hStart = hpStart
+        var hEnd = authEnd
+        var pStart = -1L
+        var pEnd = -1L
+        if (hpStart < authEnd && bp[hpStart] == 91u8) {
+            // IPv6 address in brackets
+            val close = findByte(raw, hpStart, authEnd, 93)
+            if (close < 0L) {
+                fail "invalid connection URI: ']' missing after the IPv6 address"
             }
-            val decoded = percentDecode(pair.substring(eq + 1, pair.size()))?
-            out.put(key, own decoded)
+            hStart = hpStart + 1L
+            hEnd = close
+            if (close + 1L < authEnd && bp[close + 1L] == 58u8) {
+                pStart = close + 2L
+                pEnd = authEnd
+            }
+        } else {
+            val colon = findByte(raw, hpStart, authEnd, 58)
+            if (colon >= 0L) {
+                hEnd = colon
+                pStart = colon + 1L
+                pEnd = authEnd
+            }
+        }
+        if (hEnd > hStart) {
+            val hPtr = Memory.offset(raw, hStart)
+            val hLen = hEnd - hStart
+            val hostValue = percentDecodeRaw(hPtr, hLen)?
+            out.put("host", own hostValue)
+        }
+        if (pStart >= 0L && pEnd > pStart) {
+            out.put("port", own wire.stringFrom(Memory.offset(raw, pStart), pEnd - pStart))
+        }
+        if (qPos >= 0L && qPos + 1L < n) {
+            var cur = qPos + 1L
+            while (cur <= n) {
+                val amp = findByte(raw, cur, n, 38) // '&'
+                val pairEnd = if (amp >= 0L) { amp } else { n }
+                val eq = findByte(raw, cur, pairEnd, 61) // '='
+                if (eq < 0L) {
+                    val pair = wire.stringFrom(Memory.offset(raw, cur), pairEnd - cur)
+                    fail "invalid connection URI: '=' missing in parameter '${pair}'"
+                }
+                val key = wire.stringFrom(Memory.offset(raw, cur), eq - cur)
+                if (!knownKey(key)) {
+                    fail "invalid connection URI: unknown option '${key}'"
+                }
+                val vPtr = Memory.offset(raw, eq + 1L)
+                val vLen = pairEnd - (eq + 1L)
+                val decoded = percentDecodeRaw(vPtr, vLen)?
+                out.put(key, own decoded)
+                if (amp < 0L) {
+                    break
+                }
+                cur = amp + 1L
+            }
         }
     }
     return out

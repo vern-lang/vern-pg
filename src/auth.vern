@@ -63,20 +63,71 @@ unsafe fun sendStartup(c: Address, params: List<String>): Unit ! String {
     return wire.send(c, b)?
 }
 
+const val HEX_DIGITS: String = "0123456789abcdef"
+
+unsafe fun hexEncode16(digest: Address, dst: Address): Unit {
+    val src = digest.asPtr<UByte>()
+    val dp = dst.asPtr<UByte>()
+    val hp = HEX_DIGITS.rawData().asPtr<UByte>()
+    var i = 0L
+    while (i < 16L) {
+        val v = src[i] as Long
+        dp[i shl 1] = hp[v shr 4]
+        dp[(i shl 1) + 1L] = hp[v and 15L]
+        i += 1L
+    }
+}
+
+unsafe fun md5TwoInto(p: Address, n: Long, q: Address, m: Long, out16: Address): Unit {
+    val total = n + m
+    if (total <= 256L) {
+        val stack = Memory.stackAlloc<Long>(32L)
+        if (n > 0L) {
+            Memory.move(stack, p, n)
+        }
+        if (m > 0L) {
+            Memory.move(Memory.offset(stack, n), q, m)
+        }
+        crypto.md5Into(stack, total, out16)
+        return ()
+    }
+    val buf = Memory.alloc(total)
+    if (n > 0L) {
+        Memory.move(buf, p, n)
+    }
+    if (m > 0L) {
+        Memory.move(Memory.offset(buf, n), q, m)
+    }
+    crypto.md5Into(buf, total, out16)
+    Memory.free(buf)
+}
+
 // MD5 of p || q, as 32 lowercase hex digits.
 pub unsafe fun md5Hex2(p: Address, n: Long, q: Address, m: Long): String {
-    var b = bytes.builder((n + m) as Int)
-    b.appendRaw(p, n)
-    b.appendRaw(q, m)
-    return crypto.md5(b.take()).hex()
+    val digest = Memory.stackAlloc<Long>(2L)
+    md5TwoInto(p, n, q, m, digest)
+    val out = Memory.stringBuffer(33L)
+    hexEncode16(digest, out)
+    return Memory.stringFinish(out, 32L)
 }
 
 // md5 password: "md5" + md5(md5(password + user) + salt), the salt being the 4 bytes
-// after the code in [body] ('R' frame with code 5).
+// after the code in [body] ('R' frame with code 5). Single allocation for the output String.
 pub unsafe fun md5Password(password: String, user: String, body: Address): String {
-    val inner = md5Hex2(password.rawData(), password.size() as Long, user.rawData(), user.size() as Long)
-    val outer = md5Hex2(inner.rawData(), 32L, Memory.offset(body, 4L), 4L)
-    return "md5${outer}"
+    val d1 = Memory.stackAlloc<Long>(2L)
+    md5TwoInto(password.rawData(), password.sizeLong(), user.rawData(), user.sizeLong(), d1)
+    val outerIn = Memory.stackAlloc<Long>(5L) // 40 bytes >= 36 bytes
+    hexEncode16(d1, outerIn)
+    Memory.move(Memory.offset(outerIn, 32L), Memory.offset(body, 4L), 4L)
+    val d2 = Memory.stackAlloc<Long>(2L)
+    crypto.md5Into(outerIn, 36L, d2)
+    val out = Memory.stringBuffer(36L)
+    val op = out.asPtr<UByte>()
+    op[0L] = 109u8 // 'm'
+    op[1L] = 100u8 // 'd'
+    op[2L] = 53u8  // '5'
+    hexEncode16(d2, Memory.offset(out, 3L))
+    return Memory.stringFinish(out, 35L)
 }
 
 // Client nonce: 24 random bytes from the kernel, base64-encoded.
