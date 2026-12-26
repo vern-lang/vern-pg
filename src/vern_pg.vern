@@ -38,12 +38,12 @@ pub struct Row {
 }
 
 // Column i (panics when out of range, like List.get).
-pub panic fun Row.get(i: Int): String = values.get(i)
+pub fun Row.get(i: Int): String = values.get(i)
 
 pub fun Row.size(): Int = values.size()
 
 // Name of column i (panics when out of range).
-pub panic fun Row.name(i: Int): String = names.get(i)
+pub fun Row.name(i: Int): String = names.get(i)
 
 fun indexIn(names: List<String>, name: String): Int ! String {
     var i = 0

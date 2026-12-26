@@ -195,9 +195,9 @@ pub struct Row {
     pub val nulls: List<Bool>      // true when the cell is SQL NULL
 }
 
-pub panic fun Row.get(i: Int): String             // text of column i ("" if NULL)
+pub fun Row.get(i: Int): String             // text of column i ("" if NULL)
 pub fun Row.size(): Int                           // number of columns
-pub panic fun Row.name(i: Int): String            // name of column i
+pub fun Row.name(i: Int): String            // name of column i
 pub fun Row.column(name: String): String? ! String // Ok(null) if SQL NULL; Err if column absent
 pub fun Row.columnIsNull(name: String): Bool ! String
 pub fun Row.getBytes(i: Int): Bytes ! String      // decodes bytea "\x..." text cell

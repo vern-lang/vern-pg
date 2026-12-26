@@ -189,7 +189,7 @@ unsafe fun fakeServer(own l: net.TcpListener, count: Int): Unit {
     net.closeListener(own l).orPanic("unwrap")
 }
 
-unsafe panic fun scenario(port: Int, s: Int): String {
+unsafe fun scenario(port: Int, s: Int): String {
     val db = pg.connect("host=127.0.0.1 port=${port} user=kern dbname=postgres password=x").orPanic("unwrap")
     val msg = db.query("SELECT 1").errorOrNull()
     if (msg == null) {
